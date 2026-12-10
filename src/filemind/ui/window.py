@@ -13,8 +13,11 @@ from typing import Any
 from PySide6.QtCore import QEvent, QSize, Qt, QThread, QTimer, QUrl
 from PySide6.QtGui import (
     QCloseEvent,
+    QColor,
     QDesktopServices,
+    QImage,
     QShowEvent,
+    QTextCharFormat,
     QTextCursor,
     QTextOption,
 )
@@ -36,6 +39,7 @@ from PySide6.QtWidgets import (
     QSplitter,
     QStackedWidget,
     QSystemTrayIcon,
+    QTextEdit,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -43,13 +47,14 @@ from PySide6.QtWidgets import (
 
 from filemind.config import AppPaths
 from filemind.continuous import ContinuousIndex
-from filemind.documents import EXTENSIONS, OCR_LOCATION_SUFFIX
+from filemind.documents import EXTENSIONS, IMAGE_EXTENSIONS, MAX_FILE_BYTES, OCR_LOCATION_SUFFIX
 from filemind.image_labels import image_model_installed
 from filemind.library import DuplicateReport, FileAccessError, ImportReport, Library, suggested_tags
 from filemind.organize import OrganizationSnapshot
 from filemind.qa import Questions, RemoteSettings
 from filemind.search import MAX_QUERY_CHARS, Search
 from filemind.storage import FileRecord, LocalStore, Passage, Source, StorageStatus
+from filemind.ui.image_viewer import ImagePreview
 from filemind.ui.organization import TagDialog
 from filemind.ui.organize_page import OrganizePage
 from filemind.ui.pages import (
@@ -120,6 +125,28 @@ PAGES = (
 )
 
 
+@dataclass(frozen=True, slots=True)
+class _PreviewPayload:
+    file: FileRecord
+    passage: Passage | None = None
+    pdf_data: bytes | None = None
+    image: QImage | None = None
+    quote: str = ""
+    compact_image: bool = False
+
+
+def _decode_qimage(data: bytes) -> QImage:
+    from filemind.ocr import OcrError, decode_image
+
+    try:
+        rgb = decode_image(data)
+    except OcrError as error:
+        raise FileAccessError(str(error)) from error
+    width, height = rgb.size
+    raw = rgb.tobytes("raw", "RGB")
+    return QImage(raw, width, height, width * 3, QImage.Format.Format_RGB888).copy()
+
+
 class Task(QThread):
     def __init__(
         self,
@@ -164,6 +191,18 @@ class MainWindow(QMainWindow):
         self.tray: QSystemTrayIcon | None = None
         self.task: Task | None = None
         self.catalog_task: Task | None = None
+        self.preview_task: Task | None = None
+        self.organization_task: Task | None = None
+        self._preview_request = 0
+        self._preview_active_request = 0
+        self._preview_pending: (
+            tuple[int, Callable[[Callable[[], bool]], Any], Callable[[Any], None]] | None
+        ) = None
+        self._organization_request = 0
+        self._organization_active_request = 0
+        self._organization_pending_task: (
+            tuple[int, str, Callable[[Callable[[], bool]], Any], Callable[[Any], None]] | None
+        ) = None
         self._catalog_revision = -1
         self._catalog_request = 0
         self._catalog_pending = False
@@ -444,7 +483,9 @@ class MainWindow(QMainWindow):
         self.pdf.render_failed.connect(self._pdf_failed)
         self.pdf.page_count_found.connect(self._show_pdf_page_count)
         detail_layout.addWidget(self.pdf, 1)
-        detail_layout.addWidget(self.preview, 1)
+        self.image_preview = ImagePreview()
+        detail_layout.addWidget(self.image_preview, 3)
+        detail_layout.addWidget(self.preview, 2)
         detail_layout.addWidget(self.organize_page.details, 1)
         self.detail_placeholder = QWidget()
         detail_layout.addWidget(self.detail_placeholder, 1)
@@ -562,15 +603,18 @@ class MainWindow(QMainWindow):
             splitter.setSizes([left_width, width - left_width])
 
     def _reset_detail(self) -> None:
+        self._cancel_preview()
         page = PAGES[self.pages.currentIndex()]
         self.detail_title.setText(page.detail_title)
         self.detail_hint.setText(page.detail_hint)
         self.pdf.reset()
+        self.image_preview.reset()
         self.detail_value.hide()
         self.tags_button.hide()
         self.detail_hint.show()
         self.detail_title.show()
-        self.detail_placeholder.setVisible(page.key == "search")
+        self.detail_placeholder.show()
+        self.preview.setExtraSelections([])
         self.preview.clear()
         self.preview.hide()
         self.organize_page.details.hide()
@@ -578,6 +622,8 @@ class MainWindow(QMainWindow):
     def _navigate(self, index: int) -> None:
         if index < 0:
             return
+        if PAGES[index].key != "organize":
+            self._cancel_organization()
         self._show_page(index)
         self._pending_page = PAGES[index].key
         self._start_catalog_task()
@@ -740,10 +786,11 @@ class MainWindow(QMainWindow):
             self.library_page,
             self.search_page,
             self.settings_page,
-            self.organize_page,
-            self.organize_page.details,
         ):
             page.setEnabled(enabled)
+        organize_enabled = enabled and self.organization_task is None
+        self.organize_page.setEnabled(organize_enabled)
+        self.organize_page.details.setEnabled(organize_enabled)
         self.tags_button.setEnabled(enabled)
         if enabled:
             self.cancel_duplicate_scan.hide()
@@ -770,6 +817,146 @@ class MainWindow(QMainWindow):
             if PAGES[self.pages.currentIndex()].key == "organize":
                 self._reload_organization()
 
+    def _cancel_preview(self) -> None:
+        self._preview_request += 1
+        self._preview_pending = None
+        if self.preview_task is not None:
+            self.preview_task.requestInterruption()
+
+    def _start_preview(
+        self,
+        operation: Callable[[Callable[[], bool]], Any],
+        completed: Callable[[Any], None],
+    ) -> None:
+        if self.closing:
+            return
+        self._preview_request += 1
+        self._preview_pending = (self._preview_request, operation, completed)
+        if self.preview_task is not None:
+            self.preview_task.requestInterruption()
+            return
+        self._launch_preview()
+
+    def _launch_preview(self) -> None:
+        if self.preview_task is not None or self._preview_pending is None or self.closing:
+            return
+        request, operation, completed = self._preview_pending
+        self._preview_pending = None
+        self._preview_active_request = request
+
+        def run(stop: Callable[[], bool]) -> Any:
+            return None if stop() else operation(stop)
+
+        def done(result: Any) -> None:
+            if request != self._preview_request or self.closing:
+                return
+            completed(result)
+
+        self.preview_task = Task(self, run, done)
+        self.preview_task.finished.connect(self._preview_finished)
+        self.preview_task.start()
+
+    def _preview_finished(self) -> None:
+        task = self.preview_task
+        if task is None:
+            return
+        active = self._preview_active_request
+        task.wait()
+        self.preview_task = None
+        task.deleteLater()
+        if self.closing:
+            self.close()
+            return
+        if task.error:
+            if active == self._preview_request:
+                self.statusBar().showMessage(task.error, 8000)
+                if self.detail_hint.isVisible() and self.detail_hint.text().startswith("正在读取"):
+                    self.detail_hint.setText(task.error)
+        else:
+            task.completed(task.result)
+        self._launch_preview()
+
+    def _cancel_organization(self) -> None:
+        self._organization_request += 1
+        self._organization_pending_task = None
+        if self.organization_task is not None:
+            self.organization_task.requestInterruption()
+        if self.task is None and self.statusBar().currentMessage() in {
+            "正在刷新整理页面…",
+            "正在读取整理计划…",
+        }:
+            self.statusBar().clearMessage()
+
+    def _start_organization(
+        self,
+        message: str,
+        operation: Callable[[Callable[[], bool]], Any],
+        completed: Callable[[Any], None],
+    ) -> None:
+        if self.closing:
+            return
+        self._organization_request += 1
+        self._organization_pending_task = (
+            self._organization_request,
+            message,
+            operation,
+            completed,
+        )
+        if self.organization_task is not None:
+            self.organization_task.requestInterruption()
+            return
+        self._launch_organization()
+
+    def _launch_organization(self) -> None:
+        if (
+            self.organization_task is not None
+            or self._organization_pending_task is None
+            or self.closing
+        ):
+            return
+        request, message, operation, completed = self._organization_pending_task
+        self._organization_pending_task = None
+        self._organization_active_request = request
+
+        def run(stop: Callable[[], bool]) -> Any:
+            return None if stop() else operation(stop)
+
+        def done(result: Any) -> None:
+            if request != self._organization_request or self.closing:
+                return
+            completed(result)
+
+        self.organization_task = Task(self, run, done)
+        self.organization_task.finished.connect(self._organization_finished)
+        self.organize_page.setEnabled(False)
+        self.organize_page.details.setEnabled(False)
+        if self.task is None and PAGES[self.pages.currentIndex()].key == "organize":
+            self.statusBar().showMessage(message)
+        self.organization_task.start()
+
+    def _organization_finished(self) -> None:
+        task = self.organization_task
+        if task is None:
+            return
+        active = self._organization_active_request
+        task.wait()
+        self.organization_task = None
+        task.deleteLater()
+        if self.closing:
+            self.close()
+            return
+        if self.task is None:
+            self.organize_page.setEnabled(True)
+            self.organize_page.details.setEnabled(True)
+            if self.statusBar().currentMessage() in {"正在刷新整理页面…", "正在读取整理计划…"}:
+                self.statusBar().clearMessage()
+        if task.error:
+            if active == self._organization_request:
+                self.statusBar().showMessage(task.error, 8000)
+        else:
+            task.completed(task.result)
+        self._launch_organization()
+
     def closeEvent(self, event: QCloseEvent) -> None:
         if self.tray is not None and not self.closing:
             self.hide()
@@ -778,6 +965,8 @@ class MainWindow(QMainWindow):
         self.closing = True
         self._filter_delay.stop()
         self._catalog_pending = False
+        self._cancel_preview()
+        self._cancel_organization()
         if self.monitor is not None:
             self.monitor.request_stop()
         if self.task is not None:
@@ -786,7 +975,11 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self._start_catalog_task()
-        if self.catalog_task is not None:
+        if (
+            self.catalog_task is not None
+            or self.preview_task is not None
+            or self.organization_task is not None
+        ):
             event.ignore()
             return
         if self.tray is not None:
@@ -801,6 +994,7 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self.pdf.reset()
+        self.image_preview.reset()
         super().closeEvent(event)
         if self.tray is not None:
             QApplication.quit()
@@ -815,8 +1009,15 @@ class MainWindow(QMainWindow):
 
     def shutdown(self) -> None:
         self.pdf.reset()
+        self.image_preview.reset()
         self.closing = True
         self._filter_delay.stop()
+        self._cancel_preview()
+        self._cancel_organization()
+        if self.organization_task is not None:
+            self.organization_task.wait()
+        if self.preview_task is not None:
+            self.preview_task.wait()
         if self.catalog_task is not None:
             self.catalog_task.wait()
         if self._pending_page is not None:
@@ -1054,6 +1255,15 @@ class MainWindow(QMainWindow):
         if file := self.library_page.selected_file():
             self._display_file(file)
             self.tags_button.show()
+            if (
+                file.extension in IMAGE_EXTENSIONS
+                and file.status in {"ready", "cataloged"}
+                and (file.size is None or file.size <= MAX_FILE_BYTES)
+            ):
+                self._start_preview(
+                    lambda stop, target=file: self._load_library_thumbnail(target, stop),
+                    self._show_library_thumbnail,
+                )
 
     def _edit_tags(self) -> None:
         file = self.library_page.selected_file()
@@ -1130,7 +1340,9 @@ class MainWindow(QMainWindow):
         if PAGES[self.pages.currentIndex()].key == "organize":
             page = self.organize_page
             self.detail_title.setText(page.show_detail(self.paths.workspace))
-            self.detail_hint.setVisible(page.details.isHidden())
+            hidden = page.details.isHidden()
+            self.detail_hint.setVisible(hidden)
+            self.detail_placeholder.setVisible(hidden)
 
     def _reload_organization(self) -> None:
         if self.task is not None:
@@ -1143,12 +1355,13 @@ class MainWindow(QMainWindow):
             organizer.recover()
             return organizer.snapshot(plan_id, stop)
 
-        self._start("正在刷新整理页面…", load, self.organize_page.show_snapshot)
+        self._start_organization("正在刷新整理页面…", load, self.organize_page.show_snapshot)
 
     def _save_organization_tags(self) -> None:
         page = self.organize_page
         if (file := page.selected_file()) is None:
             return
+        self._cancel_organization()
         tags, plan_id = page.tag_input.text(), page.history_id()
         organizer = self.library.organizer
 
@@ -1175,6 +1388,7 @@ class MainWindow(QMainWindow):
             )
             if not accepted:
                 return
+        self._cancel_organization()
 
         def preview(stop: Callable[[], bool]) -> OrganizationSnapshot:
             plan = organizer.preview(selected, folder)
@@ -1195,7 +1409,7 @@ class MainWindow(QMainWindow):
         page = self.organize_page
         page.show_plan(None)
         if plan_id := page.history_id():
-            self._start(
+            self._start_organization(
                 "正在读取整理计划…", lambda _: self.store.move_plan(plan_id), page.show_plan
             )
 
@@ -1226,6 +1440,7 @@ class MainWindow(QMainWindow):
         dialog.setDefaultButton(QMessageBox.StandardButton.Cancel)
         if dialog.exec() != QMessageBox.StandardButton.Yes:
             return
+        self._cancel_organization()
         organizer = self.library.organizer
 
         def execute(stop: Callable[[], bool]) -> OrganizationSnapshot:
@@ -1267,25 +1482,27 @@ class MainWindow(QMainWindow):
 
     def _preview_file(self) -> None:
         file = self.library_page.selected_file()
-        if file is not None and file.image_labels and file.status == "cataloged":
-            self._display_file(file)
-            return
         if file is not None and file.status in {"ready", "cataloged"}:
-            self._start(
-                "正在核对原文…",
-                lambda _: self._source_data(self.library.preview_file(file.id)),
-                lambda source: self._show_preview(source[0], 0, pdf_data=source[1]),
+            self._reset_detail()
+            self.detail_hint.setText("正在读取预览…")
+            self._start_preview(
+                lambda stop, file_id=file.id: self._load_file_preview(file_id, stop),
+                lambda payload: self._show_preview_payload(payload, 0),
             )
 
     def _preview_citation(self, item: QListWidgetItem) -> None:
         citation = item.data(ROLE)
         if isinstance(citation, FileRecord):
             self._reset_detail()
-            if citation.extension == ".pdf" and citation.status == "ready":
-                self._start(
-                    "正在读取 PDF…",
-                    lambda _: self._source_data(self.library.preview_file(citation.id)),
-                    lambda source: self._show_preview(source[0], 1, pdf_data=source[1]),
+            if (citation.extension == ".pdf" and citation.status == "ready") or (
+                citation.extension in IMAGE_EXTENSIONS and citation.status in {"ready", "cataloged"}
+            ):
+                self.detail_hint.setText(
+                    "正在读取图片…" if citation.extension in IMAGE_EXTENSIONS else "正在读取 PDF…"
+                )
+                self._start_preview(
+                    lambda stop, file_id=citation.id: self._load_file_preview(file_id, stop),
+                    lambda payload: self._show_preview_payload(payload, 1),
                 )
                 return
             self.detail_title.setText("文件详情")
@@ -1293,10 +1510,12 @@ class MainWindow(QMainWindow):
             return
         self._reset_detail()
         passage = citation.passage
-        self._start(
-            "正在核对原文…",
-            lambda _: self._load_source(passage),
-            lambda source: self._show_preview(source[0], 1, citation.quote, source[1]),
+        self.detail_hint.setText("正在读取预览…")
+        self._start_preview(
+            lambda stop, target=passage, quote=citation.quote: self._load_passage_preview(
+                target, quote, stop
+            ),
+            lambda payload: self._show_preview_payload(payload, 1),
         )
 
     def _ask_file(self) -> None:
@@ -1333,29 +1552,131 @@ class MainWindow(QMainWindow):
         except OSError:
             self.statusBar().showMessage("无法在资源管理器中定位文件。", 5000)
 
-    def _load_source(self, passage):
-        verified = self.library.preview(passage.chunk_id, passage.file.version)
-        return self._source_data(verified)
+    def _load_library_thumbnail(
+        self, file: FileRecord, stop: Callable[[], bool]
+    ) -> _PreviewPayload | None:
+        if stop():
+            return None
+        try:
+            data = self.library.image_snapshot(file)
+            if stop():
+                return None
+            return _PreviewPayload(file=file, image=_decode_qimage(data), compact_image=True)
+        except (FileAccessError, OSError):
+            return None
 
-    def _source_data(self, verified: Passage):
-        data = (
-            self.library.pdf_snapshot(verified.file) if verified.file.extension == ".pdf" else None
-        )
-        return verified, data
-
-    def _show_preview(self, passage: Passage, page: int, quote: str = "", pdf_data=None) -> None:
-        if self.pages.currentIndex() != page:
+    def _show_library_thumbnail(self, payload: _PreviewPayload | None) -> None:
+        if payload is None or payload.image is None or self.pages.currentIndex() != 0:
             return
-        is_ocr = passage.location.endswith(OCR_LOCATION_SUFFIX)
-        self.detail_title.setText("OCR 识别文本" if is_ocr else "原文预览")
-        details = f"{passage.file.name}\n{passage.location} · {file_origin(passage.file)}"
-        if passage.file.image_labels:
-            details += f"\n画面标签 · {passage.file.image_labels}"
-        self.detail_hint.setText(details)
+        selected = self.library_page.selected_file()
+        if selected is not None and selected.id == payload.file.id:
+            self.detail_placeholder.hide()
+            self.image_preview.show_image(payload.image, compact=True)
+
+    def _load_passage_preview(
+        self, passage: Passage, quote: str, stop: Callable[[], bool]
+    ) -> _PreviewPayload | None:
+        if stop():
+            return None
+        verified, data = self.library.preview_snapshot(passage.chunk_id, passage.file.version)
+        if stop():
+            return None
+        if verified.file.extension == ".pdf":
+            return _PreviewPayload(file=verified.file, passage=verified, pdf_data=data, quote=quote)
+        if verified.file.extension in IMAGE_EXTENSIONS:
+            image = _decode_qimage(data) if data is not None else None
+            return _PreviewPayload(file=verified.file, passage=verified, image=image, quote=quote)
+        return _PreviewPayload(file=verified.file, passage=verified, quote=quote)
+
+    def _load_file_preview(self, file_id: int, stop: Callable[[], bool]) -> _PreviewPayload | None:
+        if stop():
+            return None
+        passage, file, data = self.library.preview_file_snapshot(file_id)
+        if stop():
+            return None
+        if file.extension == ".pdf":
+            return _PreviewPayload(file=file, passage=passage, pdf_data=data)
+        if file.extension in IMAGE_EXTENSIONS:
+            image = _decode_qimage(data) if data is not None else None
+            return _PreviewPayload(file=file, passage=passage, image=image)
+        return _PreviewPayload(file=file, passage=passage)
+
+    def _apply_preview_highlights(
+        self, text: str, quote_start: int, quote_end: int, *, highlight_terms: bool
+    ) -> None:
+        document = self.preview.document()
+        maximum = max(0, document.characterCount() - 1)
+        selections: list[QTextEdit.ExtraSelection] = []
+        if quote_end > quote_start:
+            passage_fmt = QTextCharFormat()
+            passage_fmt.setBackground(QColor("#e9f1e5"))
+            passage_cursor = QTextCursor(document)
+            passage_cursor.setPosition(min(quote_start, maximum))
+            passage_cursor.setPosition(min(quote_end, maximum), QTextCursor.MoveMode.KeepAnchor)
+            selection = QTextEdit.ExtraSelection()
+            selection.cursor = passage_cursor
+            selection.format = passage_fmt
+            selections.append(selection)
+        pattern = self.search_page.result_delegate.term if highlight_terms else None
+        if pattern is not None and text:
+            fmt = QTextCharFormat()
+            fmt.setBackground(QColor("#f7db86"))
+            fmt.setForeground(QColor("#16221b"))
+            normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+            for index, match in enumerate(pattern.finditer(normalized)):
+                if index >= 200:
+                    break
+                start = len(normalized[: match.start()].encode("utf-16-le")) // 2
+                end = len(normalized[: match.end()].encode("utf-16-le")) // 2
+                cursor = QTextCursor(document)
+                cursor.setPosition(min(start, maximum))
+                cursor.setPosition(min(end, maximum), QTextCursor.MoveMode.KeepAnchor)
+                selection = QTextEdit.ExtraSelection()
+                selection.cursor = cursor
+                selection.format = fmt
+                selections.append(selection)
+        self.preview.setExtraSelections(selections)
+
+    def _show_preview_payload(self, payload: _PreviewPayload | None, page: int) -> None:
+        if payload is None or self.pages.currentIndex() != page:
+            return
+        passage = payload.passage
+        file = payload.file
         self.detail_placeholder.hide()
         self.detail_value.hide()
         self.tags_button.hide()
+        self.pdf.reset()
+        self.image_preview.reset()
+        self.preview.setExtraSelections([])
+        self.preview.clear()
+        self.preview.hide()
+
+        if passage is None:
+            if payload.image is not None:
+                details = f"{file.name} · {file_origin(file)}"
+                if file.image_labels:
+                    details += f"\n画面标签：{file.image_labels}"
+                self.detail_hint.setText(details)
+                self.detail_title.hide()
+                self.detail_hint.hide()
+                self.image_preview.show_image(payload.image, compact=False, caption=details)
+                return
+            self.detail_title.setText("文件详情")
+            self.detail_title.show()
+            self._display_file(file)
+            return
+
+        is_ocr = passage.location.endswith(OCR_LOCATION_SUFFIX)
+        self.detail_title.setText("OCR 识别文本" if is_ocr else "原文预览")
+        self.detail_title.show()
+        details = f"{passage.file.name}\n{passage.location} · {file_origin(passage.file)}"
+        if passage.file.image_labels:
+            details += f"\n画面标签：{passage.file.image_labels}"
+        self.detail_hint.setText(details)
+        self.detail_hint.show()
+
         self.preview.setPlainText(passage.section_text)
+        quote = payload.quote
         offset = passage.text.find(quote) if quote else -1
         start = passage.start + offset if offset >= 0 else passage.start
         end = start + len(quote) if offset >= 0 else passage.end
@@ -1364,20 +1685,34 @@ class MainWindow(QMainWindow):
             prefix = passage.section_text[:index].replace("\r\n", "\n").replace("\r", "\n")
             return len(prefix.encode("utf-16-le")) // 2
 
+        quote_start = position(start)
+        quote_end = position(end)
         cursor = self.preview.textCursor()
         maximum = self.preview.document().characterCount() - 1
-        cursor.setPosition(min(position(end), maximum))
-        cursor.setPosition(min(position(start), maximum), QTextCursor.MoveMode.KeepAnchor)
+        cursor.setPosition(min(quote_start, maximum))
         self.preview.setTextCursor(cursor)
+        self._apply_preview_highlights(
+            passage.section_text, quote_start, quote_end, highlight_terms=page == 1
+        )
         self.preview.show()
         self.preview.ensureCursorVisible()
-        if pdf_data is not None:
+
+        if payload.image is not None:
+            self.detail_title.hide()
+            self.detail_hint.hide()
+            caption = f"{passage.file.name} · {passage.location} · {file_origin(passage.file)}"
+            if passage.file.image_labels:
+                caption += f"\n画面标签：{passage.file.image_labels}"
+            self.image_preview.show_image(payload.image, compact=False, caption=caption)
+            return
+
+        if payload.pdf_data is not None:
             parts = passage.location.removesuffix(OCR_LOCATION_SUFFIX).split()
             term = "" if is_ocr else self.search_page.query.text().strip()[:MAX_QUERY_CHARS]
             if (
                 len(parts) == 3
                 and parts[1].isdigit()
-                and self.pdf.open_page(pdf_data, int(parts[1]), term)
+                and self.pdf.open_page(payload.pdf_data, int(parts[1]), term)
             ):
                 self.detail_title.hide()
                 self.detail_hint.hide()

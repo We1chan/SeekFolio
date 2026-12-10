@@ -23,7 +23,13 @@ from filemind.library import FileAccessError, Library
 from filemind.qa import Questions
 from filemind.search import Search
 from filemind.storage import SearchScope
-from filemind.text_index import PASSAGE_TOKENS, bge_tokenizer
+from filemind.text_index import (
+    PASSAGE_TOKENS,
+    bge_tokenizer,
+    highlight_pattern,
+    highlight_terms,
+    matched_excerpt,
+)
 from samples.materialize import write_pdf, write_sample
 
 
@@ -561,3 +567,45 @@ def test_real_model_supports_semantic_and_hybrid_search(library: Library, tmp_pa
     for mode in ("semantic", "hybrid"):
         result = search.find("预订过的书还能续借吗", mode)
         assert result.mode == mode and result.hits[0].file.name == expected.name
+
+
+def test_highlight_terms_and_matched_excerpt_window() -> None:
+    terms = highlight_terms("如何 构造 FIRST/FOLLOW 和 C++ 预测分析表")
+    assert all(not term.startswith("t") or any(ch > "f" for ch in term[1:]) for term in terms)
+    pattern = highlight_pattern("如何 构造 FIRST/FOLLOW 和 C++ 预测分析表")
+    assert pattern is not None
+    assert pattern.search("这里使用 FIRST/FOLLOW 构造") is not None
+    assert pattern.search("支持 C++ 模板") is not None
+    assert pattern.search("预测分析表") is not None
+
+    body = "前置背景说明。" * 45 + "关键结论：用 FIRST/FOLLOW 构造预测分析表。" + "后续补充。" * 30
+    excerpt = matched_excerpt(body, pattern, max_chars=120)
+    assert excerpt in body
+    assert "FIRST/FOLLOW" in excerpt
+    assert "预测分析表" in excerpt
+
+
+def test_preview_snapshot_reads_pdf_once(
+    library: Library, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import filemind.library as library_module
+
+    source = tmp_path / "single-read.pdf"
+    write_pdf(source, ["SingleReadPage"])
+    library.import_files([source])
+    passage = library.store.first_passage(library.store.files()[0].id)
+    assert passage is not None
+
+    reads = 0
+    original_read = library_module._read
+
+    def counted_read(path: Path, info: os.stat_result) -> bytes:
+        nonlocal reads
+        reads += 1
+        return original_read(path, info)
+
+    monkeypatch.setattr(library_module, "_read", counted_read)
+    verified, pdf_data = library.preview_snapshot(passage.chunk_id, passage.file.version)
+    assert verified.chunk_id == passage.chunk_id
+    assert pdf_data is not None and pdf_data.startswith(b"%PDF")
+    assert reads == 1

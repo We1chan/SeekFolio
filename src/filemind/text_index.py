@@ -81,6 +81,79 @@ def significant_terms(query: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(keyword_terms(query, precise=True)))[:64]
 
 
+def highlight_terms(query: str, *, segment: bool = True) -> tuple[str, ...]:
+    cleaned = query.strip()
+    if not cleaned:
+        return ()
+    candidates: list[str] = [cleaned]
+    for piece in cleaned.replace("/", " ").replace("\\", " ").split():
+        folded = piece.casefold()
+        if folded not in _STOP_WORDS and any(character.isalnum() for character in piece):
+            candidates.append(piece)
+    for piece in cleaned.split():
+        folded = piece.casefold()
+        if folded not in _STOP_WORDS and any(character.isalnum() for character in piece):
+            candidates.append(piece)
+    if segment:
+        for word in _terms(cleaned.casefold(), precise=True):
+            if word not in _STOP_WORDS and any(character.isalnum() for character in word):
+                candidates.append(word)
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for word in sorted(candidates, key=len, reverse=True):
+        key = word.casefold()
+        if key not in seen:
+            seen.add(key)
+            ordered.append(word)
+    return tuple(ordered[:64])
+
+
+def highlight_pattern(query: str, *, segment: bool = True) -> re.Pattern[str] | None:
+    terms = highlight_terms(query, segment=segment)
+    if not terms:
+        return None
+    return re.compile("|".join(map(re.escape, terms)), flags=re.IGNORECASE)
+
+
+def matched_excerpt(text: str, pattern: re.Pattern[str] | None, max_chars: int = 160) -> str:
+    stripped = text.strip()
+    if len(stripped) <= max_chars or pattern is None:
+        return stripped[:max_chars]
+    matches = list(pattern.finditer(stripped))
+    if not matches:
+        return stripped[:max_chars]
+    best_start = 0
+    best_score = -1
+    for match in matches[:32]:
+        window_start = max(0, match.start() - max_chars // 4)
+        window_end = min(len(stripped), window_start + max_chars)
+        window_start = max(0, window_end - max_chars)
+        score = sum(
+            1
+            for candidate in matches
+            if candidate.start() >= window_start and candidate.end() <= window_end
+        )
+        if score > best_score:
+            best_score = score
+            best_start = window_start
+    start = best_start
+    if start > 0:
+        first_in_window = next(
+            (candidate.start() for candidate in matches if candidate.start() >= start),
+            min(len(stripped), start + max_chars),
+        )
+        limit = min(first_in_window, start + 24)
+        boundary = max(
+            stripped.rfind("\n", start, limit),
+            stripped.rfind("。", start, limit),
+            stripped.rfind(" ", start, limit),
+        )
+        if boundary >= start:
+            start = boundary + 1
+    end = min(len(stripped), start + max_chars)
+    return stripped[start:end].strip()
+
+
 def catalog_terms(value: str) -> str:
     separated = value.replace("/", " ").replace("\\", " ")
     terms = list(keyword_terms(separated))

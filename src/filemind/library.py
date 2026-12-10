@@ -851,6 +851,16 @@ class Library:
         except (OSError, FileAccessError):
             return False
 
+    def verified_snapshot(self, file: FileRecord) -> bytes:
+        path = self.path_for(file)
+        data = _read(path, self._file_info(file, path))
+        if file.sha256 is not None:
+            if hashlib.sha256(data).hexdigest() != file.sha256:
+                raise FileAccessError("原文已变化。请刷新索引并重新检索。")
+        elif not self.metadata_current(file):
+            raise FileAccessError("原文已变化。请刷新索引并重新检索。")
+        return data
+
     def pdf_snapshot(self, file: FileRecord) -> bytes:
         path = self.path_for(file)
         data = _read(path, self._file_info(file, path))
@@ -858,17 +868,56 @@ class Library:
             raise FileAccessError("原文已变化。请刷新索引并重新检索。")
         return data
 
+    def image_snapshot(self, file: FileRecord) -> bytes:
+        if file.extension not in IMAGE_EXTENSIONS:
+            raise FileAccessError("此文件不是支持预览的图片格式。")
+        return self.verified_snapshot(file)
+
     def preview(self, chunk_id: int, version: int) -> Passage:
         passage = self.store.passage(chunk_id, version)
         if passage is None or not self._preview_current(passage.file):
             raise FileAccessError("原文已变化或无法读取。请刷新索引并重新检索。")
         return passage
 
+    def preview_snapshot(self, chunk_id: int, version: int) -> tuple[Passage, bytes | None]:
+        passage = self.store.passage(chunk_id, version)
+        if passage is None:
+            raise FileAccessError("原文已变化或无法读取。请刷新索引并重新检索。")
+        return passage, self._snapshot_for_preview(passage.file)
+
     def preview_file(self, file_id: int) -> Passage:
         passage = self.store.first_passage(file_id)
         if passage is None or not self._preview_current(passage.file):
             raise FileAccessError("没有可预览的原文。请检查文件状态并刷新索引。")
         return passage
+
+    def preview_file_snapshot(
+        self, file_id: int
+    ) -> tuple[Passage | None, FileRecord, bytes | None]:
+        file = self.store.file(file_id)
+        if file is None:
+            raise FileAccessError("没有可预览的原文。请检查文件状态并刷新索引。")
+        passage = self.store.first_passage(file_id)
+        if file.extension in IMAGE_EXTENSIONS:
+            if file.status == "cataloged" and file.sha256 is None:
+                if not self.metadata_current(file):
+                    raise FileAccessError("文件已变化或无法读取。请刷新索引。")
+                return passage, file, None
+            return passage, file, self.verified_snapshot(file)
+        if passage is None:
+            raise FileAccessError("没有可预览的原文。请检查文件状态并刷新索引。")
+        return passage, passage.file, self._snapshot_for_preview(passage.file)
+
+    def _snapshot_for_preview(self, file: FileRecord) -> bytes | None:
+        if file.extension == ".pdf" or file.extension in IMAGE_EXTENSIONS:
+            if file.status == "cataloged" and file.sha256 is None:
+                if not self.metadata_current(file):
+                    raise FileAccessError("原文已变化或无法读取。请刷新索引并重新检索。")
+                return None
+            return self.verified_snapshot(file)
+        if not self._preview_current(file):
+            raise FileAccessError("原文已变化或无法读取。请刷新索引并重新检索。")
+        return None
 
     def _preview_current(self, file: FileRecord) -> bool:
         return (

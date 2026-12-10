@@ -195,7 +195,7 @@ class OrganizePage(QWidget):
                     self.files.setCurrentItem(item)
         self._filter_files()
 
-        self._show_duplicates(snapshot.duplicates)
+        self._show_duplicates(snapshot.duplicates, truncated=snapshot.duplicates_truncated)
 
         with QSignalBlocker(self.history):
             self.history.clear()
@@ -229,7 +229,13 @@ class OrganizePage(QWidget):
         ]
         self._show_duplicates(groups, skipped=report.skipped)
 
-    def _show_duplicates(self, groups: list[tuple[FileRecord, ...]], *, skipped: int = 0) -> None:
+    def _show_duplicates(
+        self,
+        groups: list[tuple[FileRecord, ...]],
+        *,
+        skipped: int = 0,
+        truncated: bool = False,
+    ) -> None:
         with QSignalBlocker(self.duplicates):
             selected = self.duplicates.currentItem()
             previous = selected.data(ROLE)[0].id if selected else None
@@ -254,6 +260,8 @@ class OrganizePage(QWidget):
             else "当前索引中没有内容完全相同的文件。"
         )
 
+        if truncated:
+            summary += " 仅先显示前批结果，点击「扫描重复文件」可核对全部。"
         if skipped:
             summary += f" 跳过 {skipped:,} 个无法访问或已变化的文件。"
         self.duplicate_summary.setText(summary)

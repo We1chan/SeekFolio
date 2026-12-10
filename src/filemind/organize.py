@@ -33,6 +33,8 @@ from filemind.managed_move import locked_rename
 from filemind.storage import FileRecord, MoveItem, MovePlan, PlanSummary, move_digest
 
 ARCHIVE_ROOT = "整理"
+MAX_SNAPSHOT_DUPLICATE_GROUPS = 200
+MAX_SNAPSHOT_DUPLICATE_CHECKS = 1_500
 _GROUPS = (
     ("文档", (".pdf", ".doc", ".txt", ".md", *WORD_EXTENSIONS)),
     ("表格", SHEET_EXTENSIONS),
@@ -76,6 +78,7 @@ class OrganizationSnapshot:
     duplicates: list[tuple[FileRecord, ...]]
     history: list[PlanSummary]
     plan: MovePlan | None
+    duplicates_truncated: bool = False
 
 
 class Organizer:
@@ -88,19 +91,45 @@ class Organizer:
         files = self.store.source_files(None).values()
         managed = sorted(files, key=lambda file: (file.name.casefold(), file.id))
         duplicate_groups = []
+        duplicates_truncated = False
+        checked = 0
         for _, candidates in groupby(
             self.store.duplicate_candidates(), key=lambda file: file.sha256
         ):
             if cancelled():
                 break
-            copies = tuple(file for file in candidates if self.library.metadata_current(file))
+            if (
+                len(duplicate_groups) >= MAX_SNAPSHOT_DUPLICATE_GROUPS
+                or checked >= MAX_SNAPSHOT_DUPLICATE_CHECKS
+            ):
+                duplicates_truncated = True
+                break
+            copies = []
+            for file in candidates:
+                if cancelled():
+                    break
+                checked += 1
+                if self.library.metadata_current(file):
+                    copies.append(file)
+                if checked >= MAX_SNAPSHOT_DUPLICATE_CHECKS:
+                    duplicates_truncated = True
+                    break
+            if cancelled():
+                break
             # Multiple overlapping catalog sources can describe the same physical path.
             locations = {_key(self.library.path_for(file)): file for file in copies}
             if len(locations) > 1:
                 duplicate_groups.append(tuple(locations.values()))
         history = self.store.move_plans()
         plan = self.store.move_plan(plan_id or history[0].id) if history else None
-        return OrganizationSnapshot(managed, self.store.tags(), duplicate_groups, history, plan)
+        return OrganizationSnapshot(
+            managed,
+            self.store.tags(),
+            duplicate_groups,
+            history,
+            plan,
+            duplicates_truncated=duplicates_truncated,
+        )
 
     def edit_tags(self, file_id: int, text: str) -> None:
         tags = {}

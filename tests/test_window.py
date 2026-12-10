@@ -103,7 +103,14 @@ def test_settings_opens_the_configured_data_directory(
 
 def wait_for_task(window: MainWindow) -> None:
     def busy() -> bool:
-        return window.task is not None or window.catalog_task is not None
+        return (
+            window.task is not None
+            or window.catalog_task is not None
+            or window.preview_task is not None
+            or window._preview_pending is not None
+            or window.organization_task is not None
+            or window._organization_pending_task is not None
+        )
 
     if not busy():
         return
@@ -726,4 +733,182 @@ def test_desktop_saves_tags_and_displays_each_duplicate_path(
         assert (paths.workspace / planned.origin).is_file()
         assert not (paths.workspace / planned.destination).exists()
     finally:
+        close_window(window)
+
+
+def test_search_preview_stays_responsive_and_highlights_matched_excerpt(
+    app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = AppPaths.resolve(tmp_path / "app")
+    paths.prepare()
+    store = LocalStore(paths.database)
+    window = MainWindow(paths, store, store.initialize())
+    first = tmp_path / "notes-alpha.txt"
+    first.write_text(
+        "前置铺垫内容。" * 35 + "这里讨论进程调度与时间片轮转算法。\n", encoding="utf-8"
+    )
+    second = tmp_path / "notes-beta.txt"
+    second.write_text("第二份文档讲解进程调度中的优先级反转问题。", encoding="utf-8")
+
+    started, release = Event(), Event()
+    original_snapshot = window.library.preview_snapshot
+    slow_chunk: list[int] = []
+
+    def slow_preview(chunk_id: int, version: int):
+        if slow_chunk and chunk_id == slow_chunk[0]:
+            started.set()
+            assert release.wait(10)
+        return original_snapshot(chunk_id, version)
+
+    try:
+        assert window.library.import_files([first, second]).count == 2
+        window.show()
+        click_navigation(window, 1)
+        page = window.search_page
+        page.query.setText("进程调度 时间片")
+        page.mode.setCurrentIndex(1)
+        QTest.mouseClick(page.find_button, Qt.MouseButton.LeftButton)
+        wait_for_task(window)
+
+        assert page.results.count() == 1
+        card_text = page.results.item(0).text()
+        assert "进程调度" in card_text and "时间片" in card_text
+        assert page.result_delegate.term is not None
+        assert page.result_delegate.term.search("时间片") is not None
+        assert window.preview.isVisible()
+        assert len(window.preview.extraSelections()) >= 2
+
+        page.query.setText("进程调度")
+        QTest.mouseClick(page.find_button, Qt.MouseButton.LeftButton)
+        wait_for_task(window)
+        assert page.results.count() == 2
+
+        item0 = page.results.item(0)
+        item1 = page.results.item(1)
+        slow_chunk.append(item0.data(Qt.ItemDataRole.UserRole).passage.chunk_id)
+        monkeypatch.setattr(window.library, "preview_snapshot", slow_preview)
+
+        page.results.setCurrentRow(1)
+        wait_for_task(window)
+        page.results.setCurrentRow(0)
+        for _ in range(100):
+            QTest.qWait(10)
+            if started.is_set():
+                break
+        assert started.is_set()
+        assert page.isEnabled()
+
+        page.results.setCurrentRow(1)
+        release.set()
+        wait_for_task(window)
+        expected_name = item1.data(Qt.ItemDataRole.UserRole).passage.file.name
+        assert expected_name in window.detail_hint.text()
+    finally:
+        release.set()
+        close_window(window)
+
+
+def test_desktop_image_preview_in_library_and_search(
+    app: QApplication, tmp_path: Path, scanned_page: Image.Image
+) -> None:
+    paths = AppPaths.resolve(tmp_path / "app")
+    paths.prepare()
+    store = LocalStore(paths.database)
+    window = MainWindow(paths, store, store.initialize())
+    photo = tmp_path / "sunset-photo.png"
+    Image.new("RGB", (320, 200), color=(42, 120, 88)).save(photo, format="PNG")
+    screenshot = tmp_path / "saturn-shot.png"
+    scanned_page.save(screenshot, format="PNG")
+    try:
+        assert window.library.import_files([photo, screenshot]).count == 2
+        window.show()
+        window._reload_library()
+        wait_for_task(window)
+        click_navigation(window, 0)
+        wait_for_task(window)
+
+        files = window.library_page.files
+        photo_item = next(
+            files.item(row) for row in range(files.count()) if photo.name in files.item(row).text()
+        )
+        files.setCurrentItem(photo_item)
+        wait_for_task(window)
+        assert window.image_preview.isVisible()
+        assert not window.image_preview.image.isNull()
+        assert window.tags_button.isVisible()
+
+        QTest.mouseClick(window.library_page.preview_button, Qt.MouseButton.LeftButton)
+        wait_for_task(window)
+        assert window.image_preview.isVisible()
+        assert window.image_preview.toolbar.isVisible()
+        window.image_preview.zoom(1.25)
+        assert window.image_preview.scale == 1.25
+        window.image_preview.fullscreen()
+        assert (
+            window.image_preview.dialog is not None and window.image_preview.dialog.isFullScreen()
+        )
+        window.image_preview.dialog.reject()
+        assert window.image_preview.dialog is None
+
+        click_navigation(window, 1)
+        page = window.search_page
+        page.query.setText("sunset-photo")
+        page.mode.setCurrentIndex(3)
+        QTest.mouseClick(page.find_button, Qt.MouseButton.LeftButton)
+        wait_for_task(window)
+        assert page.results.count() == 1
+        assert window.image_preview.isVisible()
+        assert not window.image_preview.image.isNull()
+
+        page.query.setText("SATURN TRANSIT")
+        page.mode.setCurrentIndex(1)
+        QTest.mouseClick(page.find_button, Qt.MouseButton.LeftButton)
+        wait_for_task(window)
+        assert page.results.count() == 1
+        assert window.image_preview.isVisible()
+        assert window.preview.isVisible()
+        assert "SATURN" in window.preview.toPlainText().upper()
+    finally:
+        close_window(window)
+
+
+def test_organize_refresh_does_not_block_search_input(
+    app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = AppPaths.resolve(tmp_path / "app")
+    paths.prepare()
+    store = LocalStore(paths.database)
+    window = MainWindow(paths, store, store.initialize())
+    started, release = Event(), Event()
+    original_snapshot = window.library.organizer.snapshot
+
+    def slow_snapshot(plan_id, cancelled):
+        started.set()
+        assert release.wait(10)
+        return original_snapshot(plan_id, cancelled)
+
+    monkeypatch.setattr(window.library.organizer, "snapshot", slow_snapshot)
+    try:
+        window.show()
+        click_navigation(window, 2)
+        for _ in range(100):
+            QTest.qWait(10)
+            if started.is_set():
+                break
+        assert started.is_set()
+        assert window.search_page.isEnabled()
+
+        click_navigation(window, 1)
+        assert window.search_page.isEnabled()
+        assert window.search_page.query.isEnabled()
+        window.search_page.query.setText("编译原理")
+        assert window.search_page.query.text() == "编译原理"
+        assert (
+            window.organization_task is None or window.organization_task.isInterruptionRequested()
+        )
+
+        release.set()
+        wait_for_task(window)
+    finally:
+        release.set()
         close_window(window)

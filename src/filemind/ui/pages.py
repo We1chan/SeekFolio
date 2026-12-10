@@ -45,7 +45,7 @@ from filemind.documents import EXTENSIONS
 from filemind.qa import Answer, Citation, RemoteSettings
 from filemind.search import MAX_QUERY_CHARS, SearchMode, SearchResult
 from filemind.storage import FileRecord, LocalStore, SearchScope, Source, StorageStatus
-from filemind.text_index import keyword_terms
+from filemind.text_index import highlight_pattern, matched_excerpt
 from filemind.ui.theme import ChevronComboBox, line_icon
 
 ROLE = Qt.ItemDataRole.UserRole
@@ -193,48 +193,72 @@ class LibraryPage(QWidget):
 class ResultDelegate(QStyledItemDelegate):
     """Draw the same accessible item text as a file heading, location and excerpt."""
 
+    _BADGE_COLORS = {
+        "PDF": "#b8372e",
+        "DOCX": "#2b65b8",
+        "DOCM": "#2b65b8",
+        "DOC": "#2b65b8",
+        "PPTX": "#cf6d21",
+        "PPTM": "#cf6d21",
+        "PPT": "#cf6d21",
+        "XLSX": "#237847",
+        "XLS": "#237847",
+        "XLSM": "#237847",
+        "XLSB": "#237847",
+        "PNG": "#7a4ea3",
+        "JPG": "#7a4ea3",
+        "JPEG": "#7a4ea3",
+        "WEBP": "#7a4ea3",
+        "BMP": "#7a4ea3",
+        "ZIP": "#6d5b47",
+        "7Z": "#6d5b47",
+        "RAR": "#6d5b47",
+        "TAR": "#6d5b47",
+        "TGZ": "#6d5b47",
+        "EXE": "#4b5f70",
+    }
+
     def __init__(self, parent):
         super().__init__(parent)
-        self.term = None
+        self.term: re.Pattern[str] | None = None
 
-    def set_query(self, query: str) -> None:
-        terms = (
-            sorted({query, *keyword_terms(query)} - {""}, key=len, reverse=True) if query else []
-        )
-        self.term = (
-            re.compile("|".join(map(re.escape, terms)), flags=re.IGNORECASE) if terms else None
-        )
+    def set_query(self, query: str, *, segment: bool = True) -> None:
+        self.term = highlight_pattern(query, segment=segment)
 
     def sizeHint(self, option, index):
-        return QSize(220, 155)
+        return QSize(220, 128)
 
     def paint(self, painter, option, index):
         name, info, *excerpt = index.data().split("\n", 2)
         entry = index.data(ROLE)
         file = entry if isinstance(entry, FileRecord) else entry.passage.file
         ext = file.extension.lstrip(".").upper()
-        selected = option.state & QStyle.StateFlag.State_Selected
-        hovered = option.state & QStyle.StateFlag.State_MouseOver
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
 
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.translate(option.rect.topLeft())
-        card = QRectF(0, 5, option.rect.width() - 1, option.rect.height() - 12)
+        card = QRectF(2, 4, option.rect.width() - 4, option.rect.height() - 8)
         if selected or hovered:
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor("#dce5d5" if selected else "#edeee6"))
-            painter.drawRoundedRect(card, 7, 7)
-        painter.setPen(QColor("#dbdcd6"))
-        painter.drawLine(
-            QPointF(0, option.rect.height() - 1), QPointF(card.width(), option.rect.height() - 1)
-        )
+            painter.setPen(QColor("#b8ccb2") if selected else Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#dce7d6" if selected else "#eeefe9"))
+            painter.drawRoundedRect(card, 8, 8)
+        else:
+            painter.setPen(QColor("#e3e5de"))
+            painter.drawLine(
+                QPointF(14, option.rect.height() - 1),
+                QPointF(option.rect.width() - 14, option.rect.height() - 1),
+            )
 
         painter.setClipRect(card)
-        painter.translate(20, 23)
+        painter.translate(16, 16)
         self._file_mark(painter, ext)
-        painter.translate(56, 0)
-        width = int(card.width()) - 92
-        self._line(painter, name, width, 16, 0, "#111713", bold=True)
+        painter.translate(50, 0)
+        width = max(40, int(card.width()) - 82)
+        self._highlighted_line(
+            painter, name, width, 11, 0, "#132019", bold=True, highlight=self.term is not None
+        )
         size = (
             None
             if file.size is None
@@ -254,48 +278,77 @@ class ResultDelegate(QStyledItemDelegate):
         metadata = " · ".join(
             filter(None, (location, size, f"修改于 {modified}" if modified else None))
         )
-        self._line(painter, metadata, width, 11, 32, "#41433e")
-        if excerpt:
-            self._excerpt(painter, "……" + excerpt[0].strip("…") + "……", width)
+        self._highlighted_line(painter, metadata, width, 9, 25, "#56655c", highlight=False)
+        if excerpt and excerpt[0].strip():
+            self._excerpt(painter, excerpt[0].strip(), width)
         painter.restore()
 
-    @staticmethod
-    def _file_mark(painter, ext):
-        color = {"PDF": "#b3322a", "DOCX": "#2b65b8", "PPTX": "#d57424"}.get(ext, "#49735a")
+    @classmethod
+    def _file_mark(cls, painter, ext):
+        color = cls._BADGE_COLORS.get(ext, "#3d6b52")
         path = QPainterPath()
-        path.moveTo(7, 4)
-        path.lineTo(24, 4)
-        path.lineTo(35, 15)
-        path.lineTo(35, 37)
-        path.lineTo(4, 37)
-        path.lineTo(4, 7)
-        path.quadTo(4, 4, 7, 4)
+        path.moveTo(6, 3)
+        path.lineTo(22, 3)
+        path.lineTo(32, 13)
+        path.lineTo(32, 34)
+        path.lineTo(3, 34)
+        path.lineTo(3, 6)
+        path.quadTo(3, 3, 6, 3)
         path.closeSubpath()
-        path.moveTo(24, 4)
-        path.lineTo(24, 15)
-        path.lineTo(35, 15)
-        painter.setPen(QColor("#505048"))
+        path.moveTo(22, 3)
+        path.lineTo(22, 13)
+        path.lineTo(32, 13)
+        painter.setPen(QColor("#5b645c"))
         painter.setBrush(QColor("#fcfbf7"))
         painter.drawPath(path)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(color))
-        badge = QRectF(0, 24, 38, 19)
-        painter.drawRoundedRect(badge, 3, 3)
+        badge = QRectF(0, 21, 36, 17)
+        painter.drawRoundedRect(badge, 4, 4)
         painter.setPen(Qt.GlobalColor.white)
-        painter.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+        painter.setFont(QFont("Segoe UI", 7.5, QFont.Weight.Bold))
         painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, ext[:5])
 
-    @staticmethod
-    def _line(painter, text, width, points, y, color, *, bold=False):
-        font = QFont("SimSun", points, QFont.Weight.Bold if bold else QFont.Weight.Normal)
-        painter.setFont(font)
-        painter.setPen(QColor(color))
+    def _highlight_ranges(self, line: str) -> list[QTextLayout.FormatRange]:
+        if self.term is None:
+            return []
+        formats = []
+        for match in self.term.finditer(line):
+            mark = QTextLayout.FormatRange()
+            mark.start = len(line[: match.start()].encode("utf-16-le")) // 2
+            mark.length = len(match[0].encode("utf-16-le")) // 2
+            mark.format = QTextCharFormat()
+            mark.format.setBackground(QColor("#f7db86"))
+            mark.format.setForeground(QColor("#16221b"))
+            formats.append(mark)
+        return formats
+
+    def _highlighted_line(
+        self, painter, text, width, points, y, color, *, bold=False, highlight=False
+    ):
+        font = QFont(
+            "Microsoft YaHei UI",
+            points,
+            QFont.Weight.DemiBold if bold else QFont.Weight.Normal,
+        )
         metrics = QFontMetrics(font)
-        text = metrics.elidedText(text, Qt.TextElideMode.ElideRight, width)
-        painter.drawText(QPointF(0, y + metrics.ascent()), text)
+        elided = metrics.elidedText(text, Qt.TextElideMode.ElideRight, width)
+        painter.setPen(QColor(color))
+        if highlight and self.term:
+            layout = QTextLayout(elided, font)
+            if ranges := self._highlight_ranges(elided):
+                layout.setFormats(ranges)
+            layout.beginLayout()
+            line = layout.createLine()
+            line.setLineWidth(width)
+            layout.endLayout()
+            layout.draw(painter, QPointF(0, y))
+            return
+        painter.setFont(font)
+        painter.drawText(QPointF(0, y + metrics.ascent()), elided)
 
     def _excerpt(self, painter, text, width):
-        font = QFont("SimSun", 12)
+        font = QFont("Microsoft YaHei UI", 9.5)
         metrics = QFontMetrics(font)
         wrapped = QTextLayout(text, font)
         options = QTextOption()
@@ -309,26 +362,18 @@ class ResultDelegate(QStyledItemDelegate):
         start = text.encode("utf-16-le")
         first_line = start[: length * 2].decode("utf-16-le")
         remainder = start[length * 2 :].decode("utf-16-le").lstrip()
-        painter.setPen(QColor("#181b17"))
+        painter.setPen(QColor("#2c3831"))
         for index, part in enumerate((first_line, remainder)):
             if not part:
                 break
             line = metrics.elidedText(part, Qt.TextElideMode.ElideRight, width)
             layout = QTextLayout(line, font)
-            if self.term:
-                formats = []
-                for match in self.term.finditer(line):
-                    mark = QTextLayout.FormatRange()
-                    mark.start = len(line[: match.start()].encode("utf-16-le")) // 2
-                    mark.length = len(match[0].encode("utf-16-le")) // 2
-                    mark.format = QTextCharFormat()
-                    mark.format.setBackground(QColor("#f6d581"))
-                    formats.append(mark)
-                layout.setFormats(formats)
+            if ranges := self._highlight_ranges(line):
+                layout.setFormats(ranges)
             layout.beginLayout()
             layout.createLine().setLineWidth(width)
             layout.endLayout()
-            layout.draw(painter, QPointF(0, 62 + 24 * index))
+            layout.draw(painter, QPointF(0, 49 + 21 * index))
 
 
 class SearchPage(QWidget):
@@ -341,28 +386,29 @@ class SearchPage(QWidget):
         header = QFrame()
         header.setObjectName("SearchHeader")
         header_layout = QVBoxLayout(header)
-        header_layout.setContentsMargins(34, 31, 24, 20)
-        header_layout.setSpacing(11)
+        header_layout.setContentsMargins(28, 22, 24, 16)
+        header_layout.setSpacing(10)
         header_layout.addWidget(label("智能检索", "PageTitle"))
-        header_layout.addSpacing(8)
 
         self.query = QLineEdit()
         self.query.setObjectName("SearchQuery")
         self.query.setAccessibleName("检索词或问题")
-        self.query.setPlaceholderText("输入关键词或问题")
+        self.query.setPlaceholderText("输入关键词、自然语言问题或文件名")
         field = QFrame()
         field.setObjectName("SearchField")
         field_row = QHBoxLayout(field)
-        field_row.setContentsMargins(17, 0, 11, 0)
-        field_row.setSpacing(11)
+        field_row.setContentsMargins(13, 0, 8, 0)
+        field_row.setSpacing(9)
         search_mark = QLabel()
-        search_mark.setPixmap(line_icon("search").pixmap(QSize(24, 24), self.devicePixelRatioF()))
+        search_mark.setPixmap(
+            line_icon("search", "#4e6257").pixmap(QSize(18, 18), self.devicePixelRatioF())
+        )
         field_row.addWidget(search_mark)
         field_row.addWidget(self.query, 1)
         clear = QToolButton()
         clear.setObjectName("ClearSearch")
-        clear.setIcon(line_icon("close"))
-        clear.setIconSize(QSize(24, 24))
+        clear.setIcon(line_icon("close", "#5c6d63"))
+        clear.setIconSize(QSize(18, 18))
         clear.setAccessibleName("清空检索词")
         clear.setToolTip("清空检索词")
         clear.clicked.connect(self.query.clear)
@@ -373,7 +419,7 @@ class SearchPage(QWidget):
         self.find_button = button("检索", "FindContent")
         self.find_button.setProperty("primary", True)
         actions = QHBoxLayout()
-        actions.setSpacing(12)
+        actions.setSpacing(10)
         actions.addWidget(field, 1)
         actions.addWidget(self.find_button)
 
@@ -398,15 +444,15 @@ class SearchPage(QWidget):
         self.scope_button.setAccessibleName("选择检索和问答范围")
         self.file_ids: tuple[int, ...] | None = None
         filters = QHBoxLayout()
-        filters.setSpacing(11)
-        mode_menu = button("检索模式：", "SearchModeMenu")
+        filters.setSpacing(8)
+        mode_menu = button("检索模式", "SearchModeMenu")
         mode_menu.setAccessibleName("检索模式与更多选项")
         mode_menu.setToolTip("文件名检索、筛选与问答")
         menu = QMenu(mode_menu)
         mode_menu.setMenu(menu)
         filters.addWidget(mode_menu)
         modes = QButtonGroup(self)
-        for index, title in enumerate(("混合", "关键词", "语义")):
+        for index, title in enumerate(("混合", "关键词", "语义", "文件名")):
             choice = button(title, "ModeChoice")
             choice.setCheckable(True)
             choice.setChecked(index == 0)
@@ -423,16 +469,27 @@ class SearchPage(QWidget):
                 mode.setChecked(modes.id(mode) == index)
             modes.setExclusive(True)
             filename.setChecked(index == 3)
-            mode_menu.setText("文件名与路径" if index == 3 else "检索模式：")
 
         self.mode.currentIndexChanged.connect(sync_mode)
         filters.addStretch()
         self.ask_action = menu.addAction("问答")
         options = menu.addAction("筛选与范围")
         options.setCheckable(True)
+        self.ask_button = button("问答", "ToolbarPill")
+        self.ask_button.setAccessibleName("基于当前范围问答")
+        self.ask_button.setToolTip("基于检索到的资料生成问答或原文摘录")
+        self.ask_button.clicked.connect(self.ask_action.trigger)
+        self.filter_button = button("筛选", "ToolbarPill")
+        self.filter_button.setCheckable(True)
+        self.filter_button.setAccessibleName("展开格式、来源与文件范围筛选")
+        self.filter_button.toggled.connect(options.setChecked)
+        options.toggled.connect(self.filter_button.setChecked)
+        filters.addWidget(self.ask_button)
+        filters.addWidget(self.filter_button)
         advanced = QWidget()
         advanced_row = QHBoxLayout(advanced)
-        advanced_row.setContentsMargins(0, 0, 0, 0)
+        advanced_row.setContentsMargins(0, 2, 0, 0)
+        advanced_row.setSpacing(8)
         for widget in (self.extension, self.source, self.scope_button):
             advanced_row.addWidget(widget)
         advanced_row.addStretch()
@@ -458,11 +515,11 @@ class SearchPage(QWidget):
         summary.setObjectName("ResultHeader")
         self.note = label("输入检索词，查看相关文件。", "ResultCount", wrap=True)
         summary_row = QHBoxLayout(summary)
-        summary_row.setContentsMargins(14, 9, 6, 9)
-        summary.setMinimumHeight(50)
+        summary_row.setContentsMargins(12, 6, 4, 6)
+        summary.setMinimumHeight(44)
         summary_row.addWidget(self.note, 1)
         self.sort = ChevronComboBox()
-        self.sort.setFixedWidth(124)
+        self.sort.setFixedWidth(120)
         self.sort.setObjectName("ResultSort")
         self.sort.setAccessibleName("检索结果排序")
         self.sort.addItems(["按相关度排序", "按文件名排序", "按修改时间排序"])
@@ -581,7 +638,7 @@ class SearchPage(QWidget):
             )
 
     def _sort_changed(self, index: int) -> None:
-        self.sort.setFixedWidth(144 if index == 2 else 124)
+        self.sort.setFixedWidth(136 if index == 2 else 120)
         if self.last_search is not None:
             self.show_search(self.last_search)
 
@@ -597,7 +654,7 @@ class SearchPage(QWidget):
 
     def show_search(self, result: SearchResult) -> None:
         self.clear_results()
-        self.result_delegate.set_query(self.query.text().strip())
+        self.result_delegate.set_query(self.query.text().strip(), segment=result.mode != "filename")
         self.last_search = result
         self.sort.setVisible(bool(result.hits))
         summary = f"找到 {len(result.hits)} 个相关文件" if result.hits else "未找到匹配文件。"
@@ -611,16 +668,17 @@ class SearchPage(QWidget):
             copies = f" · 共 {hit.copies} 份相同内容" if hit.copies > 1 else ""
             if hit.passages:
                 passage = hit.passages[0]
-                self._show_citation(Citation(passage, passage.text.strip()[:130]), copies=copies)
+                quote = matched_excerpt(passage.text, self.result_delegate.term, max_chars=160)
+                self._show_citation(Citation(passage, quote), copies=copies)
             else:
                 detail = (
-                    f"画面标签 · {hit.file.image_labels}"
+                    f"画面标签：{hit.file.image_labels}"
                     if hit.file.image_labels
-                    else f"{file_origin(hit.file)} · {hit.file.relative_path}"
+                    else hit.file.relative_path
                 )
                 _add_item(
                     self.results,
-                    f"{hit.file.name}{copies}\n{detail}",
+                    f"{hit.file.name}{copies}\n{file_origin(hit.file)}\n{detail}",
                     hit.file,
                 )
 
@@ -629,7 +687,7 @@ class SearchPage(QWidget):
 
     def show_answer(self, result: Answer) -> None:
         self.clear_results()
-        self.result_delegate.set_query("")
+        self.result_delegate.set_query(self.query.text().strip())
         self.note.setText(result.notice or "选择引用可查看对应原文。")
         if result.text:
             self.answer.setPlainText(result.text)
@@ -639,9 +697,21 @@ class SearchPage(QWidget):
 
     def _show_citation(self, citation: Citation, prefix: str = "", *, copies: str = "") -> None:
         passage = citation.passage
-        excerpt = " ".join(citation.quote.split())
-        if len(excerpt) > 130:
-            excerpt = excerpt[:130] + "…"
+        raw_stripped = passage.text.strip()
+        quote = citation.quote.strip()
+        offset = raw_stripped.find(quote) if quote else 0
+        clipped_start = passage.start > 0 or offset > 0
+        clipped_end = passage.end < len(passage.section_text.rstrip()) or (
+            offset >= 0 and offset + len(quote) < len(raw_stripped)
+        )
+        excerpt = " ".join(quote.split())
+        if len(excerpt) > 150:
+            excerpt = excerpt[:150]
+            clipped_end = True
+        if clipped_start and not excerpt.startswith("…"):
+            excerpt = "…" + excerpt
+        if clipped_end and not excerpt.endswith("…"):
+            excerpt = excerpt + "…"
         _add_item(
             self.results,
             f"{prefix}{passage.file.name}{copies}\n"
