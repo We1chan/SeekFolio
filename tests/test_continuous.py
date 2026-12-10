@@ -9,12 +9,12 @@ import numpy as np
 import pytest
 from xlsxwriter import Workbook
 
-from filemind.continuous import ContinuousIndex
-from filemind.embeddings import DIMENSIONS, FINGERPRINT, SemanticIndex
-from filemind.library import Library
-from filemind.qa import Questions
-from filemind.search import Search
-from filemind.storage import SearchScope
+from seekfolio.continuous import ContinuousIndex
+from seekfolio.embeddings import DIMENSIONS, FINGERPRINT, SemanticIndex
+from seekfolio.library import Library
+from seekfolio.qa import Questions
+from seekfolio.search import Search
+from seekfolio.storage import SearchScope
 
 
 def wait_for(predicate, timeout: float = 12) -> None:
@@ -40,7 +40,7 @@ def test_catalog_scans_past_the_old_limit_and_retains_large_files(
     secret = nested / "credentials.txt"
     secret.write_text("ExcludedNeedle", encoding="utf-8")
     note = nested / "中文笔记.md"
-    note.write_text("FileMindMarkdownNeedle", encoding="utf-8")
+    note.write_text("SeekFolioMarkdownNeedle", encoding="utf-8")
     hardlink = nested / "硬链接.md"
     os.link(note, hardlink)
     library.link_directory(root)
@@ -51,7 +51,7 @@ def test_catalog_scans_past_the_old_limit_and_retains_large_files(
     assert [hit.file.name for hit in search.find("workspace Installer", "keyword").hits] == [
         target.name
     ]
-    hits = search.find("FileMindMarkdownNeedle", "keyword").hits
+    hits = search.find("SeekFolioMarkdownNeedle", "keyword").hits
     assert len(hits) == 1 and hits[0].copies == 2
     assert hits[0].file.name in {note.name, hardlink.name}
     assert not search.find("ExcludedNeedle", "keyword").hits
@@ -111,7 +111,7 @@ def test_watcher_handles_new_changed_moved_and_deleted_text_without_refresh(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("filemind.continuous.EVENT_SECONDS", 0.12)
+    monkeypatch.setattr("seekfolio.continuous.EVENT_SECONDS", 0.12)
     root = tmp_path / "documents"
     root.mkdir()
     source_id = library.register_directory(root)
@@ -179,7 +179,7 @@ def test_embeddings_are_committed_during_a_directory_scan(
     library.import_files([note])
     library.paths.model.parent.mkdir(parents=True, exist_ok=True)
     library.paths.model.touch()
-    monkeypatch.setattr("filemind.embeddings.BgeModel", lambda _: Model())
+    monkeypatch.setattr("seekfolio.embeddings.BgeModel", lambda _: Model())
     service = ContinuousIndex(library)
     monkeypatch.setattr(service, "_update", scan_in_progress)
     scope = SearchScope(content_only=True)
@@ -209,7 +209,7 @@ def test_copy_reuses_vector_and_refreshes_cached_search(
     model = library.paths.model
     model.parent.mkdir()
     model.touch()
-    monkeypatch.setattr("filemind.embeddings.BgeModel", lambda _: Model())
+    monkeypatch.setattr("seekfolio.embeddings.BgeModel", lambda _: Model())
     semantic = SemanticIndex(model, library.store)
     scope = SearchScope(content_only=True)
     reads = []

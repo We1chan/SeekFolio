@@ -13,9 +13,9 @@ from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING
 
-from filemind.model_files import ModelError, install_model_file, verified_bytes
-from filemind.storage import LocalStore, SearchScope
-from filemind.text_index import MAX_MODEL_TOKENS, bge_tokenizer
+from seekfolio.model_files import ModelError, install_model_file, verified_bytes
+from seekfolio.storage import LocalStore, SearchScope
+from seekfolio.text_index import MAX_MODEL_TOKENS, bge_tokenizer
 
 if TYPE_CHECKING:
     import numpy as np
@@ -59,7 +59,7 @@ class BgeModel:
         self._lock = Lock()
         if (
             GPU_PROVIDER in ort.get_available_providers()
-            and os.environ.get("FILEMIND_EMBED_DEVICE") != "cpu"
+            and os.environ.get("SEEKFOLIO_EMBED_DEVICE") != "cpu"
         ):
             try:
                 self.session = self._session(model, gpu=True)

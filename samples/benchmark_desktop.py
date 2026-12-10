@@ -16,12 +16,12 @@ from time import perf_counter, sleep
 
 from xlsxwriter import Workbook
 
-from filemind.config import AppPaths
-from filemind.continuous import ContinuousIndex
-from filemind.library import Library
-from filemind.storage import LocalStore
-from filemind.text_index import bge_tokenizer, keyword_terms
 from samples.materialize import write_pdf, write_sample
+from seekfolio.config import AppPaths
+from seekfolio.continuous import ContinuousIndex
+from seekfolio.library import Library
+from seekfolio.storage import LocalStore
+from seekfolio.text_index import bge_tokenizer, keyword_terms
 
 PDF_LENGTHS = (2, 3, 4, 5, 8, 10, 12, 16, 20, 24, 30, 40)
 PROCESSING_OPERATIONS = ("mixed_import", "mixed_watch", "markdown_watch", "markdown_changes")
@@ -162,7 +162,7 @@ def benchmark_pdf(root: Path, repeats: int) -> None:
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
 
-    from filemind.ui.pdf_reader import PdfReader
+    from seekfolio.ui.pdf_reader import PdfReader
 
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     app = QApplication([])
@@ -233,7 +233,7 @@ def main() -> None:
     if args.scenario == "processing":
         tuple(keyword_terms("进程调度 scheduling"))
         bge_tokenizer()
-    with tempfile.TemporaryDirectory(prefix="filemind-benchmark-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="seekfolio-benchmark-") as temporary:
         if args.scenario == "pdf":
             benchmark_pdf(Path(temporary), args.repeats)
         else:

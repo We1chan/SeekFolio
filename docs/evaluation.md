@@ -28,7 +28,7 @@ MRR 使用每条有答案查询的首个正确文件排名，漏检按零计。�
 
 ```powershell
 . .\scripts\dev-env.ps1
-uv run --locked python -m filemind --install-model --data-dir .\data\p0
+uv run --locked python -m seekfolio --install-model --data-dir .\data\p0
 uv run --locked python -m samples.evaluate --model .\data\p0\models\bge-small-zh-v1.5.onnx --output .\data\p0\evaluation.json
 ```
 

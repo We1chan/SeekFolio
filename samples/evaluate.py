@@ -10,17 +10,17 @@ import tempfile
 import time
 from pathlib import Path
 
-from filemind.config import AppPaths, checkout_data_dir
-from filemind.embeddings import MODEL_ID, MODEL_SHA256
-from filemind.library import Library
-from filemind.search import Search, SearchMode
-from filemind.storage import LocalStore
 from samples.materialize import write_sample
+from seekfolio.config import AppPaths, checkout_data_dir
+from seekfolio.embeddings import MODEL_ID, MODEL_SHA256
+from seekfolio.library import Library
+from seekfolio.search import Search, SearchMode
+from seekfolio.storage import LocalStore
 
 
 def evaluate(search: Search, mode: SearchMode, queries: list, file_count: int) -> dict:
     started = time.perf_counter()
-    warm = search.find("FileMind 评测预热", mode, limit=file_count)
+    warm = search.find("SeekFolio 评测预热", mode, limit=file_count)
     cold_ms = (time.perf_counter() - started) * 1_000
     if warm.mode != mode:
         return {"skipped": warm.notice}
@@ -76,7 +76,7 @@ def main() -> None:
     }
     temporary = checkout_data_dir() / "tmp"
     temporary.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="filemind-eval-", dir=temporary) as directory:
+    with tempfile.TemporaryDirectory(prefix="seekfolio-eval-", dir=temporary) as directory:
         root = Path(directory)
         inputs = root / "corpus"
         inputs.mkdir()

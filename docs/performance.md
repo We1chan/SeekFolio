@@ -1,4 +1,4 @@
-# FileMind 桌面性能评测
+# SeekFolio 桌面性能评测
 
 2026-11-22，Windows 11 26200，8 个逻辑处理器，CPython 3.12.16，SQLite 3.53.1。使用同一台机器、同一 uv 环境和仓库所在的 X 盘。每轮使用新的临时资料库。测试数据由仓库生成。
 
@@ -44,21 +44,21 @@ uv sync --locked
 uv run --locked python -m samples.benchmark_desktop processing
 uv run --locked python -m samples.benchmark_desktop pdf
 
-$fileMindBenchmarkRoot = (Get-Location).Path
-$fileMindBenchmarkBase = Join-Path $env:TEMP ("filemind-compare-" + [guid]::NewGuid())
-New-Item -ItemType Directory -Path $fileMindBenchmarkBase | Out-Null
-$fileMindSavedPythonPath = $env:PYTHONPATH
+$seekFolioBenchmarkRoot = (Get-Location).Path
+$seekFolioBenchmarkBase = Join-Path $env:TEMP ("seekfolio-compare-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $seekFolioBenchmarkBase | Out-Null
+$seekFolioSavedPythonPath = $env:PYTHONPATH
 try {
-    foreach ($fileMindTrial in @(@{ Commit = 'c7d587f'; Scenario = 'processing' },
+    foreach ($seekFolioTrial in @(@{ Commit = 'c7d587f'; Scenario = 'processing' },
                                  @{ Commit = 'a558f1d'; Scenario = 'pdf' })) {
-        $fileMindTrialPath = Join-Path $fileMindBenchmarkBase $fileMindTrial.Commit
-        git archive --format=zip --output="$fileMindTrialPath.zip" $fileMindTrial.Commit src pyproject.toml
-        Expand-Archive -LiteralPath "$fileMindTrialPath.zip" -DestinationPath $fileMindTrialPath
-        $env:PYTHONPATH = "$fileMindTrialPath/src;$fileMindBenchmarkRoot"
-        uv run --locked python -m samples.benchmark_desktop $fileMindTrial.Scenario
+        $seekFolioTrialPath = Join-Path $seekFolioBenchmarkBase $seekFolioTrial.Commit
+        git archive --format=zip --output="$seekFolioTrialPath.zip" $seekFolioTrial.Commit src pyproject.toml
+        Expand-Archive -LiteralPath "$seekFolioTrialPath.zip" -DestinationPath $seekFolioTrialPath
+        $env:PYTHONPATH = "$seekFolioTrialPath/src;$seekFolioBenchmarkRoot"
+        uv run --locked python -m samples.benchmark_desktop $seekFolioTrial.Scenario
     }
 } finally {
-    $env:PYTHONPATH = $fileMindSavedPythonPath
+    $env:PYTHONPATH = $seekFolioSavedPythonPath
 }
 ```
 

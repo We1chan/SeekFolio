@@ -4,10 +4,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Literal
 
-from filemind.embeddings import ModelError, SemanticIndex
-from filemind.library import Library, _continue
-from filemind.storage import FileRecord, Passage, SearchScope
-from filemind.text_index import catalog_terms, significant_terms
+from seekfolio.embeddings import ModelError, SemanticIndex
+from seekfolio.library import Library, _continue
+from seekfolio.storage import FileRecord, Passage, SearchScope
+from seekfolio.text_index import catalog_terms, significant_terms
 
 SearchMode = Literal["keyword", "semantic", "hybrid", "filename"]
 MAX_QUERY_CHARS = 1_500

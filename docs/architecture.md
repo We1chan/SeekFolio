@@ -27,21 +27,23 @@ flowchart LR
 
 | 模块 | 当前职责 |
 | --- | --- |
-| `filemind.__main__` | 启动、诊断、下载模型及数据目录锁 |
-| `filemind.ui` | 桌面交互、索引任务、检索结果、引用及纯文本、图片和 PDF 预览 |
-| `filemind.config` | 默认应用数据路径与显式 `--data-dir` |
-| `filemind.library` | 保存受管副本、检查来源权限、扫描、重试及原文校验 |
-| `filemind.organize` 和 `filemind.managed_move` | 标签建议、重复分组、整理计划、逐项移动和撤销，以及中断恢复 |
-| `filemind.documents` 和 `filemind.text_index` | 格式解析、位置与原文保留、WordPiece 分块及 jieba 分词 |
-| `filemind.ocr` | 在隔离解析进程内光栅化扫描页，用本地中英文模型识别文字 |
-| `filemind.image_labels` | 校验图片分类模型，在 CPU 上为图片生成常见物体标签 |
-| `filemind.continuous` | 监听目录、合并变更、分批补建内容和向量 |
-| `filemind.file_metadata` 和 `filemind.windows` | 压缩包目录、EXE 版本资源、Windows 目录解析和登录启动 |
-| `filemind.storage` | 数据库迁移、资料库状态、原文、FTS5 和向量 |
-| `filemind.search` 和 `filemind.embeddings` | 文件级 BM25、余弦相似度和 RRF 排序 |
-| `filemind.qa` | 限定证据、调用问答服务并核验引用 |
+| `seekfolio.__main__` | 启动、诊断、下载模型及数据目录锁 |
+| `seekfolio.ui` | 桌面交互、索引任务、检索结果、引用及纯文本、图片和 PDF 预览 |
+| `seekfolio.config` | 默认应用数据路径与显式 `--data-dir` |
+| `seekfolio.library` | 保存受管副本、检查来源权限、扫描、重试及原文校验 |
+| `seekfolio.organize` 和 `seekfolio.managed_move` | 标签建议、重复分组、整理计划、逐项移动和撤销，以及中断恢复 |
+| `seekfolio.documents` 和 `seekfolio.text_index` | 格式解析、位置与原文保留、WordPiece 分块及 jieba 分词 |
+| `seekfolio.ocr` | 在隔离解析进程内光栅化扫描页，用本地中英文模型识别文字 |
+| `seekfolio.image_labels` | 校验图片分类模型，在 CPU 上为图片生成常见物体标签 |
+| `seekfolio.continuous` | 监听目录、合并变更、分批补建内容和向量 |
+| `seekfolio.file_metadata` 和 `seekfolio.windows` | 压缩包目录、EXE 版本资源、Windows 目录解析和登录启动 |
+| `seekfolio.storage` | 数据库迁移、资料库状态、原文、FTS5 和向量 |
+| `seekfolio.search` 和 `seekfolio.embeddings` | 文件级 BM25、余弦相似度和 RRF 排序 |
+| `seekfolio.qa` | 限定证据、调用问答服务并核验引用 |
 
 SQLite 结构版本 9 添加画面标签与相应词项索引，保留文件 ID 和已有引用。每个数据目录由一个桌面进程管理。SQLite 使用 WAL 支持扫描时读索引。交互文件写入与后台目录索引共享调度。向量按不可复用的文本块 ID 写入，文件内容更新后旧块的向量写入自动跳过。源码环境的资料库、权重和临时文件位于仓库的 `data/`。
+
+项目原名 FileMind。打开资料库前，若数据目录只有旧的 `filemind.sqlite3`，`AppPaths.adopt_legacy_database` 会先合并 WAL，确认没有其他连接后改名为 `seekfolio.sqlite3`，否则提示先退出旧版且不改动文件。桌面启动默认资料库时，`windows.replace_legacy_startup` 把旧的 `FileMind` 登录启动项换成当前入口。
 
 ## 文件与索引
 

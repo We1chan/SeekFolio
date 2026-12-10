@@ -15,9 +15,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from filemind.documents import MAX_PAGES
-from filemind.ui.pages import button, label
-from filemind.ui.theme import ChevronComboBox, line_icon
+from seekfolio.documents import MAX_PAGES
+from seekfolio.ui.pages import button, label
+from seekfolio.ui.theme import ChevronComboBox, line_icon
 
 MAX_FRAME_BYTES = 16 * 1024 * 1024
 
@@ -203,7 +203,7 @@ class PdfReader(QWidget):
         executable = Path(sys.executable)
         if executable.stem.lower() == "pythonw":
             executable = executable.with_name("python.exe")
-        process.start(str(executable), ["-m", "filemind.pdf_render"])
+        process.start(str(executable), ["-m", "seekfolio.pdf_render"])
         term = self.term.encode("utf-8")
         process.write(len(term).to_bytes(4, "big") + len(self.data).to_bytes(4, "big") + term)
         process.write(self.data)
@@ -284,7 +284,7 @@ class PdfReader(QWidget):
             self.dialog.close()
             return
         dialog = QDialog(self.window())
-        dialog.setWindowTitle("FileMind · 原文预览")
+        dialog.setWindowTitle("SeekFolio · 原文预览")
         box = QVBoxLayout(dialog)
         box.addWidget(self.toolbar)
         box.addWidget(self.view, 1)

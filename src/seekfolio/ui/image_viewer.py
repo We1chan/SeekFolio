@@ -12,8 +12,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from filemind.ui.pages import button, label
-from filemind.ui.theme import line_icon
+from seekfolio.ui.pages import button, label
+from seekfolio.ui.theme import line_icon
 
 
 class _ImageCanvas(QLabel):
@@ -190,7 +190,7 @@ class ImagePreview(QWidget):
             self.dialog.close()
             return
         dialog = QDialog(self.window())
-        dialog.setWindowTitle("FileMind · 图片预览")
+        dialog.setWindowTitle("SeekFolio · 图片预览")
         box = QVBoxLayout(dialog)
         box.addWidget(self.toolbar)
         box.addWidget(self.view, 1)

@@ -22,12 +22,12 @@ from PySide6.QtWidgets import (
     QSystemTrayIcon,
 )
 
-from filemind.config import AppPaths
-from filemind.storage import LocalStore
-from filemind.ui.organization import TagDialog
-from filemind.ui.pages import PAGE_COUNT_ROLE
-from filemind.ui.tray import TrayMenu
-from filemind.ui.window import MainWindow
+from seekfolio.config import AppPaths
+from seekfolio.storage import LocalStore
+from seekfolio.ui.organization import TagDialog
+from seekfolio.ui.pages import PAGE_COUNT_ROLE
+from seekfolio.ui.tray import TrayMenu
+from seekfolio.ui.window import MainWindow
 
 
 @pytest.fixture(scope="module")
@@ -128,7 +128,7 @@ def wait_for_task(window: MainWindow) -> None:
     timeout.timeout.connect(loop.quit)
     timeout.start(10_000)
     loop.exec()
-    assert not busy(), "FileMind background task did not finish"
+    assert not busy(), "SeekFolio background task did not finish"
 
 
 def close_window(window: MainWindow) -> None:
@@ -362,9 +362,9 @@ import win32api
 import win32con
 import win32gui
 
-from filemind.config import AppPaths
-from filemind.storage import LocalStore
-from filemind.ui.window import MainWindow
+from seekfolio.config import AppPaths
+from seekfolio.storage import LocalStore
+from seekfolio.ui.window import MainWindow
 
 app = QApplication([])
 paths = AppPaths.resolve(Path(sys.argv[1]))
@@ -376,7 +376,7 @@ try:
     window._tray_activated(QSystemTrayIcon.ActivationReason.Trigger)
     app.processEvents()
     hwnd = int(window.winId())
-    assert win32gui.IsWindowVisible(hwnd), "FileMind window is hidden at the Win32 level"
+    assert win32gui.IsWindowVisible(hwnd), "SeekFolio window is hidden at the Win32 level"
     style = win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE)
     assert style & win32con.WS_CAPTION == win32con.WS_CAPTION
 
@@ -497,9 +497,9 @@ def test_desktop_import_search_and_open_citation(
         "getOpenFileNames",
         staticmethod(lambda *a, **k: ([str(source)], "")),
     )
-    monkeypatch.setenv("FILEMIND_LLM_URL", "https://provider.invalid/v1/chat/completions")
-    monkeypatch.setenv("FILEMIND_LLM_MODEL", "mock")
-    monkeypatch.setenv("FILEMIND_LLM_API_KEY", "example-key")
+    monkeypatch.setenv("SEEKFOLIO_LLM_URL", "https://provider.invalid/v1/chat/completions")
+    monkeypatch.setenv("SEEKFOLIO_LLM_MODEL", "mock")
+    monkeypatch.setenv("SEEKFOLIO_LLM_API_KEY", "example-key")
     requests = []
 
     def mock_answer(settings, question, evidence):
@@ -510,7 +510,7 @@ def test_desktop_import_search_and_open_citation(
             "citations": [{"chunk_id": passage.chunk_id, "version": passage.file.version}],
         }
 
-    monkeypatch.setattr("filemind.qa._request_answer", mock_answer)
+    monkeypatch.setattr("seekfolio.qa._request_answer", mock_answer)
     paths = AppPaths.resolve(tmp_path / "app")
     paths.prepare()
     store = LocalStore(paths.database)
@@ -556,7 +556,7 @@ def test_desktop_import_search_and_open_citation(
         assert "第 1 行" in window.detail_hint.text()
         assert window.preview.toPlainText() == source.read_text(encoding="utf-8")
         monkeypatch.setattr(
-            "filemind.ui.window.QInputDialog.getText", lambda *args: ("FIRST/FOLLOW", True)
+            "seekfolio.ui.window.QInputDialog.getText", lambda *args: ("FIRST/FOLLOW", True)
         )
         citation_file_id = window._result_file().id
         window.ask_file.click()

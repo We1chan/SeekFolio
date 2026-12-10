@@ -8,10 +8,12 @@ from collections.abc import Callable
 from pathlib import Path
 from uuid import UUID
 
-from filemind.config import AppPaths
+from seekfolio.config import AppPaths
 
 _RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
-_VALUE = "FileMind"
+_VALUE = "SeekFolio"
+# 项目原名 FileMind 时登记的启动项，命令指向已不存在的 filemind 模块。
+_LEGACY_VALUE = "FileMind"
 
 CAPTION_BUTTON_WIDTH = 45
 CAPTION_HEIGHT = 32
@@ -226,7 +228,7 @@ def common_locations() -> tuple[Path, ...]:
 def startup_command() -> str:
     interpreter = Path(sys.executable).with_name("pythonw.exe")
     if not interpreter.is_file():
-        raise OSError("找不到 FileMind 的后台 Python 入口。")
+        raise OSError("找不到 SeekFolio 的后台 Python 入口。")
     paths = AppPaths.resolve()
     return subprocess.list2cmdline(
         [
@@ -234,7 +236,7 @@ def startup_command() -> str:
             "-X",
             f"pycache_prefix={paths.bytecode}",
             "-m",
-            "filemind",
+            "seekfolio",
             "--tray",
             "--data-dir",
             str(paths.root),
@@ -266,12 +268,29 @@ def set_startup(enabled: bool) -> None:
             raise OSError("安装路径过长，无法登记到 Windows 登录启动项。")
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _RUN, access=winreg.KEY_SET_VALUE) as key:
             winreg.SetValueEx(key, _VALUE, 0, winreg.REG_SZ, command)
-    else:
-        try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN, access=winreg.KEY_SET_VALUE) as key:
-                winreg.DeleteValue(key, _VALUE)
-        except FileNotFoundError:
-            pass
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN, access=winreg.KEY_SET_VALUE) as key:
+            for name in (_LEGACY_VALUE,) if enabled else (_VALUE, _LEGACY_VALUE):
+                try:
+                    winreg.DeleteValue(key, name)
+                except FileNotFoundError:
+                    pass
+    except FileNotFoundError:
+        pass
+
+
+def replace_legacy_startup() -> None:
+    """把旧版 FileMind 的登录启动项换成当前入口。"""
+    if os.name != "nt":
+        return
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN) as key:
+            winreg.QueryValueEx(key, _LEGACY_VALUE)
+    except OSError:
+        return
+    set_startup(True)
 
 
 def archive_console_encoding() -> str:

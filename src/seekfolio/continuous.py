@@ -13,10 +13,10 @@ from time import monotonic
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
-from filemind.documents import EXTENSIONS, file_extension
-from filemind.embeddings import ModelError, SemanticIndex
-from filemind.library import Library
-from filemind.storage import Source
+from seekfolio.documents import EXTENSIONS, file_extension
+from seekfolio.embeddings import ModelError, SemanticIndex
+from seekfolio.library import Library
+from seekfolio.storage import Source
 
 RECONCILE_SECONDS = 600
 EVENT_SECONDS = 2
@@ -77,9 +77,9 @@ class ContinuousIndex:
         self._source_roots: tuple[tuple[Path, int], ...] = ()
         self._observer = Observer(timeout=0.5)
         self._watches = {}
-        self._thread = Thread(target=self._run, name="FileMind index", daemon=True)
+        self._thread = Thread(target=self._run, name="SeekFolio index", daemon=True)
         self._vector_thread = Thread(
-            target=self._run_embeddings, name="FileMind embeddings", daemon=True
+            target=self._run_embeddings, name="SeekFolio embeddings", daemon=True
         )
         self.error = ""
 

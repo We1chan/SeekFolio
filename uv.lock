@@ -114,61 +114,6 @@ wheels = [
 ]
 
 [[package]]
-name = "filemind"
-version = "0.1.0.dev3"
-source = { editable = "." }
-dependencies = [
-    { name = "defusedxml" },
-    { name = "jieba" },
-    { name = "numpy" },
-    { name = "onnxruntime", marker = "platform_machine != 'AMD64' or sys_platform != 'win32'" },
-    { name = "onnxruntime-directml", marker = "platform_machine == 'AMD64' and sys_platform == 'win32'" },
-    { name = "pillow" },
-    { name = "pypdf" },
-    { name = "pypdfium2" },
-    { name = "pyside6-essentials" },
-    { name = "python-calamine" },
-    { name = "pywin32", marker = "sys_platform == 'win32'" },
-    { name = "rapidocr" },
-    { name = "tokenizers" },
-    { name = "watchdog" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-    { name = "python-docx" },
-    { name = "python-pptx" },
-    { name = "ruff" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "defusedxml", specifier = ">=0.7,<1" },
-    { name = "jieba", specifier = ">=0.42.1,<0.43" },
-    { name = "numpy", specifier = ">=2,<3" },
-    { name = "onnxruntime", marker = "platform_machine != 'AMD64' or sys_platform != 'win32'", specifier = ">=1.22,<2" },
-    { name = "onnxruntime-directml", marker = "platform_machine == 'AMD64' and sys_platform == 'win32'", specifier = ">=1.24.4,<2" },
-    { name = "pillow", specifier = ">=13,<14" },
-    { name = "pypdf", specifier = ">=7,<8" },
-    { name = "pypdfium2", specifier = ">=5.15.2,<6" },
-    { name = "pyside6-essentials", specifier = ">=6.12,<6.13" },
-    { name = "python-calamine", specifier = ">=0.4,<1" },
-    { name = "pywin32", marker = "sys_platform == 'win32'", specifier = ">=308" },
-    { name = "rapidocr", specifier = "==3.10.0" },
-    { name = "tokenizers", specifier = ">=0.21,<1" },
-    { name = "watchdog", specifier = ">=6,<7" },
-]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "pytest", specifier = ">=8.4,<10" },
-    { name = "python-docx", specifier = ">=1.2,<2" },
-    { name = "python-pptx", specifier = ">=1,<2" },
-    { name = "ruff", specifier = ">=0.12,<1" },
-]
-
-[[package]]
 name = "flatbuffers"
 version = "25.12.19"
 source = { registry = "https://pypi.org/simple" }
@@ -697,6 +642,61 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/b9/ab/d8e407669ffe5014429baf780c2df47e001968a6e4c17f615e2e7b13a9ba/ruff-0.17.4-py3-none-win32.whl", hash = "sha256:3971a78cba76298b284c8321e6d40d93045ed348bec5c369d85099efc97fb7cf", size = 9931993, upload-time = "2026-11-05T18:52:11.169Z" },
     { url = "https://files.pythonhosted.org/packages/bd/15/42af8a72d8946e3c9efd2bbf6641e462b6832783b0d043d63ef5b280ba7f/ruff-0.17.4-py3-none-win_amd64.whl", hash = "sha256:67c5a894fc054cf41f75f7afa24815de5a74329d97634126c2a1015740ff4e8c", size = 10292922, upload-time = "2026-11-05T18:52:13.436Z" },
     { url = "https://files.pythonhosted.org/packages/68/9e/f1dbffcfb8ff25dadbc21f87a8b73c3848abe4abada9d4b08ccef8bec40c/ruff-0.17.4-py3-none-win_arm64.whl", hash = "sha256:181ae38a9a8fb94925bf7d0794327b48d7fd7f4b50cfd84c0e999cc09ef8d131", size = 9889396, upload-time = "2026-11-05T18:52:15.549Z" },
+]
+
+[[package]]
+name = "seekfolio"
+version = "0.1.0.dev3"
+source = { editable = "." }
+dependencies = [
+    { name = "defusedxml" },
+    { name = "jieba" },
+    { name = "numpy" },
+    { name = "onnxruntime", marker = "platform_machine != 'AMD64' or sys_platform != 'win32'" },
+    { name = "onnxruntime-directml", marker = "platform_machine == 'AMD64' and sys_platform == 'win32'" },
+    { name = "pillow" },
+    { name = "pypdf" },
+    { name = "pypdfium2" },
+    { name = "pyside6-essentials" },
+    { name = "python-calamine" },
+    { name = "pywin32", marker = "sys_platform == 'win32'" },
+    { name = "rapidocr" },
+    { name = "tokenizers" },
+    { name = "watchdog" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+    { name = "python-docx" },
+    { name = "python-pptx" },
+    { name = "ruff" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "defusedxml", specifier = ">=0.7,<1" },
+    { name = "jieba", specifier = ">=0.42.1,<0.43" },
+    { name = "numpy", specifier = ">=2,<3" },
+    { name = "onnxruntime", marker = "platform_machine != 'AMD64' or sys_platform != 'win32'", specifier = ">=1.22,<2" },
+    { name = "onnxruntime-directml", marker = "platform_machine == 'AMD64' and sys_platform == 'win32'", specifier = ">=1.24.4,<2" },
+    { name = "pillow", specifier = ">=13,<14" },
+    { name = "pypdf", specifier = ">=7,<8" },
+    { name = "pypdfium2", specifier = ">=5.15.2,<6" },
+    { name = "pyside6-essentials", specifier = ">=6.12,<6.13" },
+    { name = "python-calamine", specifier = ">=0.4,<1" },
+    { name = "pywin32", marker = "sys_platform == 'win32'", specifier = ">=308" },
+    { name = "rapidocr", specifier = "==3.10.0" },
+    { name = "tokenizers", specifier = ">=0.21,<1" },
+    { name = "watchdog", specifier = ">=6,<7" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pytest", specifier = ">=8.4,<10" },
+    { name = "python-docx", specifier = ">=1.2,<2" },
+    { name = "python-pptx", specifier = ">=1,<2" },
+    { name = "ruff", specifier = ">=0.12,<1" },
 ]
 
 [[package]]

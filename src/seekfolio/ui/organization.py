@@ -2,8 +2,8 @@
 
 from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLineEdit, QVBoxLayout, QWidget
 
-from filemind.storage import FileRecord
-from filemind.ui.pages import _actions, button, label
+from seekfolio.storage import FileRecord
+from seekfolio.ui.pages import _actions, button, label
 
 
 class TagDialog(QDialog):

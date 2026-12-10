@@ -6,7 +6,7 @@ import pypdfium2 as pdfium
 from PySide6.QtCore import QBuffer, QIODevice, QRectF
 from PySide6.QtGui import QColor, QImage, QPainter
 
-from filemind.documents import MAX_FILE_BYTES, MAX_PAGES
+from seekfolio.documents import MAX_FILE_BYTES, MAX_PAGES
 
 
 def main():

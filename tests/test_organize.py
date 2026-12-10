@@ -8,8 +8,8 @@ from zipfile import ZipFile
 
 import pytest
 
-from filemind.library import FileAccessError, Library
-from filemind.storage import LocalStore
+from seekfolio.library import FileAccessError, Library
+from seekfolio.storage import LocalStore
 
 
 def test_tags_and_exact_duplicates_use_current_index(library: Library, tmp_path: Path) -> None:

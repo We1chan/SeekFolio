@@ -10,15 +10,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
 
-from filemind.documents import (
+from seekfolio.documents import (
     LEGACY_OFFICE_EXTENSIONS,
     SHEET_EXTENSIONS,
     WORD_EXTENSIONS,
     Section,
     file_extension,
 )
-from filemind.image_labels import image_label_keywords
-from filemind.text_index import TextChunk, catalog_terms, significant_terms
+from seekfolio.image_labels import image_label_keywords
+from seekfolio.text_index import TextChunk, catalog_terms, significant_terms
 
 SCHEMA_VERSION = 9
 OFFICE_PARSER_VERSION = 1
@@ -369,7 +369,7 @@ class LocalStore:
             schema_version = connection.execute("PRAGMA user_version").fetchone()[0]
             if not 0 <= schema_version <= SCHEMA_VERSION:
                 raise UnsupportedSchemaError(
-                    f"当前 FileMind 无法打开数据库结构版本 {schema_version}。"
+                    f"当前 SeekFolio 无法打开数据库结构版本 {schema_version}。"
                     "请使用与该数据匹配的应用版本。"
                 )
             if schema_version == 0:

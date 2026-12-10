@@ -11,8 +11,8 @@ from itertools import accumulate
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from filemind.config import checkout_data_dir, installed_data_dir
-from filemind.documents import EXTENSIONS, Section, line_location
+from seekfolio.config import checkout_data_dir, installed_data_dir
+from seekfolio.documents import EXTENSIONS, Section, line_location
 
 if TYPE_CHECKING:
     import jieba

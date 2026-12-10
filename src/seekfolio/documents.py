@@ -58,7 +58,7 @@ MAX_PARSER_MEMORY_BYTES = 2 * 1024 * 1024 * 1024
 _REQUEST = struct.Struct("!II")
 _LENGTH = struct.Struct("!I")
 _LABEL_REQUEST = "--label"
-_IMAGE_MODEL_ENV = "FILEMIND_PARSER_IMAGE_MODEL"
+_IMAGE_MODEL_ENV = "SEEKFOLIO_PARSER_IMAGE_MODEL"
 _BATCH_EXTENSIONS = frozenset(
     (*OCR_EXTENSIONS, *WORD_EXTENSIONS, *SLIDE_EXTENSIONS, *SHEET_EXTENSIONS)
 )
@@ -93,7 +93,7 @@ def _parser_command(argument: str) -> list[str]:
     executable = Path(sys.executable)
     if executable.stem.lower() == "pythonw":
         executable = executable.with_name("python.exe")
-    return [str(executable), "-m", "filemind.documents", argument]
+    return [str(executable), "-m", "seekfolio.documents", argument]
 
 
 def _parser_environment(temp_dir: Path, image_model: Path | None = None) -> dict[str, str]:
@@ -162,7 +162,7 @@ class DocumentParser:
         self.image_model = image_model
         self._process: subprocess.Popen[bytes] | None = None
         self._remaining = 0
-        self._io = ThreadPoolExecutor(max_workers=1, thread_name_prefix="FileMind parser")
+        self._io = ThreadPoolExecutor(max_workers=1, thread_name_prefix="SeekFolio parser")
 
     def parse(self, data: bytes, extension: str) -> ParsedDocument:
         if extension not in _BATCH_EXTENSIONS:
@@ -314,7 +314,7 @@ def _pdf_document(data: bytes) -> ParsedDocument:
     if not scan_pages:
         return ParsedDocument(sections)
 
-    from filemind.ocr import pdf_text
+    from seekfolio.ocr import pdf_text
 
     texts, notice = pdf_text(data, scan_pages, deadline)
     if texts:
@@ -327,7 +327,7 @@ def _pdf_document(data: bytes) -> ParsedDocument:
 
 
 def _image_document(data: bytes, *, labels_only: bool = False) -> ParsedDocument:
-    from filemind.ocr import OcrError, decode_image, recognize_image
+    from seekfolio.ocr import OcrError, decode_image, recognize_image
 
     try:
         image = decode_image(data)
@@ -337,8 +337,8 @@ def _image_document(data: bytes, *, labels_only: bool = False) -> ParsedDocument
     labels = None
     notice = ""
     if model := os.environ.get(_IMAGE_MODEL_ENV):
-        from filemind.image_labels import classify_image
-        from filemind.model_files import ModelError
+        from seekfolio.image_labels import classify_image
+        from seekfolio.model_files import ModelError
 
         try:
             labels = classify_image(image, Path(model))
@@ -578,7 +578,7 @@ def _legacy_office_sections(data: bytes, extension: str) -> Iterator[tuple[int, 
     import pythoncom
     from win32com.ifilter import ifilter
 
-    with tempfile.TemporaryDirectory(prefix="filemind-office-") as directory:
+    with tempfile.TemporaryDirectory(prefix="seekfolio-office-") as directory:
         snapshot = Path(directory) / f"source{extension}"
         snapshot.write_bytes(data)
         reader = None
@@ -681,7 +681,7 @@ def _serve_batch(source: BinaryIO, sink: BinaryIO) -> None:
 
 def _parser_main() -> None:
     if os.name == "nt":
-        from filemind.windows import limit_current_process_memory
+        from seekfolio.windows import limit_current_process_memory
 
         # Apply the limit in the interpreter that parses content, including when
         # the Windows virtual-environment launcher started this process.

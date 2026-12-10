@@ -7,7 +7,7 @@ from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from filemind.model_files import ModelError, install_model_file, verified_bytes
+from seekfolio.model_files import ModelError, install_model_file, verified_bytes
 
 if TYPE_CHECKING:
     from PIL import Image

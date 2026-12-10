@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import logging
 import sqlite3
 import sys
 from collections.abc import Sequence
@@ -14,15 +15,15 @@ from PySide6.QtGui import QFont
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from filemind import __version__
-from filemind.config import AppPaths
-from filemind.embeddings import install_model
-from filemind.image_labels import install_image_model
-from filemind.library import FileAccessError, Library
-from filemind.model_files import ModelError
-from filemind.storage import LocalStore, StorageStatus, UnsupportedSchemaError
-from filemind.ui.window import MainWindow
-from filemind.windows import common_locations, set_startup
+from seekfolio import __version__
+from seekfolio.config import AppPaths, LegacyDatabaseInUse
+from seekfolio.embeddings import install_model
+from seekfolio.image_labels import install_image_model
+from seekfolio.library import FileAccessError, Library
+from seekfolio.model_files import ModelError
+from seekfolio.storage import LocalStore, StorageStatus, UnsupportedSchemaError
+from seekfolio.ui.window import MainWindow
+from seekfolio.windows import common_locations, replace_legacy_startup, set_startup
 
 
 def _activate_existing(name: str) -> bool:
@@ -53,7 +54,7 @@ def _initialize_desktop_store(store: LocalStore) -> StorageStatus:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="filemind", description="FileMind Windows 桌面应用")
+    parser = argparse.ArgumentParser(prog="seekfolio", description="SeekFolio Windows 桌面应用")
     parser.add_argument("--data-dir", type=Path, help="指定应用数据目录")
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--check", action="store_true", help="检查本地存储和 FTS5 并退出")
@@ -67,7 +68,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     actions.add_argument("--enable-startup", action="store_true", help="登录 Windows 时从托盘启动")
     actions.add_argument("--disable-startup", action="store_true", help="关闭 Windows 登录启动")
     parser.add_argument("--tray", action="store_true", help="启动到系统托盘")
-    parser.add_argument("--version", action="version", version=f"FileMind {__version__}")
+    parser.add_argument("--version", action="version", version=f"SeekFolio {__version__}")
     args = parser.parse_args(argv)
 
     if args.enable_startup or args.disable_startup:
@@ -104,7 +105,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     app = None
     if not args.check and not args.add_common_locations:
         app = QApplication([])
-        app.setApplicationName("FileMind")
+        app.setApplicationName("SeekFolio")
         app.setApplicationVersion(__version__)
         app.setStyle("Fusion")
         font = QFont("Microsoft YaHei UI", 10)
@@ -144,17 +145,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         channel = (
-            "filemind-"
+            "seekfolio-"
             + hashlib.sha256(str(paths.root).casefold().encode("utf-8")).hexdigest()[:24]
         )
         if app is not None or args.add_common_locations:
-            lock = QLockFile(str(paths.root / "filemind.lock"))
+            lock = QLockFile(str(paths.root / "seekfolio.lock"))
             lock.setStaleLockTime(0)
             if not lock.tryLock(0):
                 if app is not None and (args.tray or _activate_existing(channel)):
                     return 0
                 return report_startup_error(
-                    app, "无法锁定此数据目录。请检查是否已有 FileMind 窗口正在使用它。"
+                    app, "无法锁定此数据目录。请检查是否已有 SeekFolio 窗口正在使用它。"
                 )
         if app is not None:
             server = QLocalServer()
@@ -162,6 +163,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             QLocalServer.removeServer(channel)
             server.newConnection.connect(accept_connections)
             server.listen(channel)
+        paths.adopt_legacy_database()
         store = LocalStore(paths.database)
         status = _initialize_desktop_store(store) if app is not None else store.initialize()
         if args.add_common_locations:
@@ -187,13 +189,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             )
             return 0 if status.fts5_available else 1
-        window = MainWindow(
-            paths,
-            store,
-            status,
-            monitor=True,
-            startup_allowed=paths.root == AppPaths.resolve().root and sys.platform == "win32",
-        )
+        startup_allowed = paths.root == AppPaths.resolve().root and sys.platform == "win32"
+        if startup_allowed:
+            try:
+                replace_legacy_startup()
+            except OSError:
+                logging.getLogger(__name__).warning("无法更新旧版登录启动项", exc_info=True)
+        window = MainWindow(paths, store, status, monitor=True, startup_allowed=startup_allowed)
+    except LegacyDatabaseInUse as error:
+        return startup_error(str(error))
     except UnsupportedSchemaError as error:
         return startup_error(str(error))
     except FileAccessError as error:
@@ -219,7 +223,7 @@ def report_startup_error(app: QApplication | None, message: str) -> int:
     if app is None:
         print(message, file=sys.stderr)
     else:
-        QMessageBox.critical(None, "FileMind 无法启动", message)
+        QMessageBox.critical(None, "SeekFolio 无法启动", message)
     return 1
 
 

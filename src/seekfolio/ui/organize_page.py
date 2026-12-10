@@ -18,11 +18,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from filemind.documents import MAX_FILE_BYTES
-from filemind.library import DuplicateReport
-from filemind.organize import OrganizationSnapshot, archived, suggested_tag
-from filemind.storage import FileRecord, MovePlan
-from filemind.ui.pages import ROLE, STATUS, _actions, _add_item, _list, button, file_origin, label
+from seekfolio.documents import MAX_FILE_BYTES
+from seekfolio.library import DuplicateReport
+from seekfolio.organize import OrganizationSnapshot, archived, suggested_tag
+from seekfolio.storage import FileRecord, MovePlan
+from seekfolio.ui.pages import ROLE, STATUS, _actions, _add_item, _list, button, file_origin, label
 
 _MOVE_STATUS = {
     "pending": "待执行",

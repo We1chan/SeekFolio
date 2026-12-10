@@ -8,8 +8,8 @@ from contextlib import ExitStack, contextmanager
 from ctypes import wintypes
 from pathlib import Path
 
-from filemind.documents import MAX_FILE_BYTES
-from filemind.library import FileAccessError, _fingerprint, _inspect, _require_file
+from seekfolio.documents import MAX_FILE_BYTES
+from seekfolio.library import FileAccessError, _fingerprint, _inspect, _require_file
 
 if sys.platform == "win32":
     import ntsecuritycon

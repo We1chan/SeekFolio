@@ -1,6 +1,6 @@
-# FileMind
+# SeekFolio
 
-FileMind 是《智能软件工程》课程项目。Windows 桌面开发版可持续索引本机文件，按名称、路径或内容查找资料，定位原文并用资料回答问题。文件与索引保存在本机。
+SeekFolio（原名 FileMind）是《智能软件工程》课程项目。Windows 桌面开发版可持续索引本机文件，按名称、路径或内容查找资料，定位原文并用资料回答问题。文件与索引保存在本机。
 
 ## 在 Windows 上运行
 
@@ -9,7 +9,7 @@ FileMind 是《智能软件工程》课程项目。Windows 桌面开发版可持
 ```powershell
 . .\scripts\dev-env.ps1
 uv sync --locked
-uv run --locked filemind
+uv run --locked seekfolio
 ```
 
 从源码启动时，SQLite 数据库、受管副本和模型保存在仓库的 `data/library/`。开发命令在 `data/` 下存放缓存、Python 和临时文件。设置页可以打开当前资料库目录。单独安装的应用可用 `--data-dir` 指定存放位置。
@@ -44,10 +44,10 @@ PDF 优先使用页面原有文字，对无文字的页面做 OCR，命中后可
 
 ### 按画面内容找图片
 
-安装 MobileNetV3-Small 后，FileMind 在 CPU 后台为图片生成画面标签。例如在「智能检索」使用关键词或混合模式输入「找一张小狗的照片」，可命中带「狗」标签且图中没有文字的照片。画面标签可在结果和文件详情中查看。模型使用固定物体类别，常见类别提供中文标签。
+安装 MobileNetV3-Small 后，SeekFolio 在 CPU 后台为图片生成画面标签。例如在「智能检索」使用关键词或混合模式输入「找一张小狗的照片」，可命中带「狗」标签且图中没有文字的照片。画面标签可在结果和文件详情中查看。模型使用固定物体类别，常见类别提供中文标签。
 
 ```powershell
-uv run --locked python -m filemind --install-image-model
+uv run --locked python -m seekfolio --install-image-model
 ```
 
 模型和类别表约 9.8 MiB，安装时下载并校验。在后台补扫或手动「刷新索引」时会给已有图片补标签，保留已有 OCR。图片内容变更后重新分类，搜索时读取已保存的标签索引。使用独立资料库时，给安装命令加上同一个 `--data-dir`。
@@ -57,16 +57,16 @@ uv run --locked python -m filemind --install-image-model
 在本机安装 BGE Small 中文模型后，可使用语义与混合检索。以下命令下载约 95 MB 的 ONNX 权重并校验 SHA-256。缺少权重时应用显示「语义检索未启用」并使用关键词检索。
 
 ```powershell
-uv run --locked python -m filemind --install-model
+uv run --locked python -m seekfolio --install-model
 ```
 
 Windows x64 优先用 DirectML GPU 计算 BGE 向量，GPU 不可用时会回退到 CPU。「设置与任务」会显示当前推理设备。PDF、Office 和文本的解析由 CPU 执行。已有的向量在切换推理设备后可以继续使用。
 
 ### 带引用问答
 
-问答默认展示带位置的原文摘录。使用兼容 Chat Completions 的服务时，在启动前设置 `FILEMIND_LLM_URL`（完整的 HTTPS 接口地址）、`FILEMIND_LLM_MODEL` 和 `FILEMIND_LLM_API_KEY`。直连 OpenAI 可用 `https://api.openai.com/v1/chat/completions` 和模型名 `gpt-6-luna`。参见 [OpenAI 官方模型文档](https://developers.openai.com/api/docs/models/gpt-6-luna)。
+问答默认展示带位置的原文摘录。使用兼容 Chat Completions 的服务时，在启动前设置 `SEEKFOLIO_LLM_URL`（完整的 HTTPS 接口地址）、`SEEKFOLIO_LLM_MODEL` 和 `SEEKFOLIO_LLM_API_KEY`。直连 OpenAI 可用 `https://api.openai.com/v1/chat/completions` 和模型名 `gpt-6-luna`。参见 [OpenAI 官方模型文档](https://developers.openai.com/api/docs/models/gpt-6-luna)。
 
-如果 FileMind 已在托盘运行，先通过托盘菜单退出，再从有配置的环境启动。打开「设置与任务」，勾选「允许远程问答」后，问答会向指定服务发送当前问题、限定范围内的相关摘录及引用编号。证据不足时会说明原因，并保留已找到的摘录。服务不可用或引用校验失败时也可查看原文摘录。
+如果 SeekFolio 已在托盘运行，先通过托盘菜单退出，再从有配置的环境启动。打开「设置与任务」，勾选「允许远程问答」后，问答会向指定服务发送当前问题、限定范围内的相关摘录及引用编号。证据不足时会说明原因，并保留已找到的摘录。服务不可用或引用校验失败时也可查看原文摘录。
 
 ### 智能整理
 
@@ -81,15 +81,24 @@ Windows x64 优先用 DirectML GPU 计算 BGE 向量，GPU 不可用时会回退
 如果需要隔离演示或测试数据，可以显式指定目录。
 
 ```powershell
-uv run --locked python -m filemind --install-model --data-dir .\data\demo
-uv run --locked filemind --data-dir .\data\demo
+uv run --locked python -m seekfolio --install-model --data-dir .\data\demo
+uv run --locked seekfolio --data-dir .\data\demo
 ```
 
 无需打开窗口即可检查版本、SQLite 结构版本和 FTS5 支持。诊断会初始化指定目录的数据库。
 
 ```powershell
-uv run --locked python -m filemind --check --data-dir .\data\check
+uv run --locked python -m seekfolio --check --data-dir .\data\check
 ```
+
+### 从 FileMind 升级
+
+项目原名 FileMind。拉取新代码后重新运行 `uv sync --locked`，命令和模块名改为 `seekfolio`。
+
+- SeekFolio 首次打开旧资料库时（包括 `--check`），`filemind.sqlite3` 会改名为 `seekfolio.sqlite3`，索引、标签和整理记录保持不变。旧版仍在使用数据库时会提示先退出旧版。
+- 已开启的 Windows 登录启动项会在首次启动默认资料库后换成新入口。
+- 远程问答的环境变量改为 `SEEKFOLIO_LLM_URL`、`SEEKFOLIO_LLM_MODEL` 和 `SEEKFOLIO_LLM_API_KEY`。
+- 单独安装的应用默认使用 `%LOCALAPPDATA%\SeekFolio`。要继续使用旧目录，用 `--data-dir` 指定 `%LOCALAPPDATA%\FileMind`。
 
 ## 开发文档
 

@@ -5,10 +5,10 @@ from threading import Thread
 
 import pytest
 
-from filemind.library import Library
-from filemind.qa import Questions, RemoteSettings
-from filemind.search import Search
-from filemind.storage import SearchScope
+from seekfolio.library import Library
+from seekfolio.qa import Questions, RemoteSettings
+from seekfolio.search import Search
+from seekfolio.storage import SearchScope
 
 
 @pytest.mark.parametrize("reply_style", ["json", "wrapped", "fallback"])
@@ -54,10 +54,10 @@ def test_remote_is_opt_in_and_sends_only_scoped_evidence(
         thread.start()
         try:
             monkeypatch.setenv(
-                "FILEMIND_LLM_URL", f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
+                "SEEKFOLIO_LLM_URL", f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
             )
-            monkeypatch.setenv("FILEMIND_LLM_MODEL", "mock")
-            monkeypatch.setenv("FILEMIND_LLM_API_KEY", "example-key")
+            monkeypatch.setenv("SEEKFOLIO_LLM_MODEL", "mock")
+            monkeypatch.setenv("SEEKFOLIO_LLM_API_KEY", "example-key")
             remote = RemoteSettings.from_environment()
             assert remote is not None
             questions = Questions(Search(library))
@@ -118,7 +118,7 @@ def test_unverified_or_unavailable_answers_fall_back(
         marker = {"marker": " [2]", "no_marker": ""}.get(invalid, " [1]")
         return {"answer": "Unverified model text" + marker, "citations": [citation]}
 
-    monkeypatch.setattr("filemind.qa._request_answer", bad_answer)
+    monkeypatch.setattr("seekfolio.qa._request_answer", bad_answer)
     remote = RemoteSettings("https://provider.invalid/v1/chat/completions", "mock", "example-key")
     answer = Questions(Search(library)).ask("UniqueKeyword", "keyword", remote=remote)
     assert answer.text == ""
@@ -134,7 +134,7 @@ def test_insufficient_remote_evidence_keeps_local_excerpts(
     note = tmp_path / "notes.txt"
     note.write_text("Existing evidence contains only a course title.", encoding="utf-8")
     library.import_files([note])
-    monkeypatch.setattr("filemind.qa._request_answer", lambda *_: {"answer": "", "citations": []})
+    monkeypatch.setattr("seekfolio.qa._request_answer", lambda *_: {"answer": "", "citations": []})
     settings = RemoteSettings("https://provider.invalid/v1/chat/completions", "mock", "example-key")
 
     result = Questions(Search(library)).ask("course title", "keyword", remote=settings)

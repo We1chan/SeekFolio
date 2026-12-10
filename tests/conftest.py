@@ -4,10 +4,10 @@ from pathlib import Path
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 
-from filemind import library as library_module
-from filemind.config import AppPaths
-from filemind.library import Library
-from filemind.storage import LocalStore
+from seekfolio import library as library_module
+from seekfolio.config import AppPaths
+from seekfolio.library import Library
+from seekfolio.storage import LocalStore
 
 
 def pytest_configure() -> None:

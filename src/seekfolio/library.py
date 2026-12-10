@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
 from uuid import uuid4
 
-from filemind.config import AppPaths, checkout_data_dir, installed_data_dir
-from filemind.documents import (
+from seekfolio.config import AppPaths, checkout_data_dir, installed_data_dir
+from seekfolio.documents import (
     ARCHIVE_EXTENSIONS,
     EXTENSIONS,
     IMAGE_EXTENSIONS,
@@ -31,9 +31,9 @@ from filemind.documents import (
     DocumentParser,
     file_extension,
 )
-from filemind.file_metadata import file_metadata
-from filemind.image_labels import IMAGE_LABEL_VERSION, image_model_installed
-from filemind.storage import (
+from seekfolio.file_metadata import file_metadata
+from seekfolio.image_labels import IMAGE_LABEL_VERSION, image_model_installed
+from seekfolio.storage import (
     OFFICE_PARSER_VERSION,
     RECHUNKED_EXTENSIONS,
     FileRecord,
@@ -41,10 +41,10 @@ from filemind.storage import (
     Passage,
     Source,
 )
-from filemind.text_index import keyword_terms, split_section
+from seekfolio.text_index import keyword_terms, split_section
 
 if TYPE_CHECKING:
-    from filemind.organize import Organizer
+    from seekfolio.organize import Organizer
 
 DISCOVERY_BATCH = 256
 _SKIPPED_DIRECTORIES = {
@@ -252,7 +252,7 @@ class Library:
 
     @cached_property
     def organizer(self) -> "Organizer":
-        from filemind.organize import Organizer
+        from seekfolio.organize import Organizer
 
         return Organizer(self)
 

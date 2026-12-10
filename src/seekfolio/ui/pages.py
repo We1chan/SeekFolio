@@ -41,12 +41,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from filemind.documents import EXTENSIONS
-from filemind.qa import Answer, Citation, RemoteSettings
-from filemind.search import MAX_QUERY_CHARS, SearchMode, SearchResult
-from filemind.storage import FileRecord, LocalStore, SearchScope, Source, StorageStatus
-from filemind.text_index import highlight_pattern, matched_excerpt
-from filemind.ui.theme import ChevronComboBox, line_icon
+from seekfolio.documents import EXTENSIONS
+from seekfolio.qa import Answer, Citation, RemoteSettings
+from seekfolio.search import MAX_QUERY_CHARS, SearchMode, SearchResult
+from seekfolio.storage import FileRecord, LocalStore, SearchScope, Source, StorageStatus
+from seekfolio.text_index import highlight_pattern, matched_excerpt
+from seekfolio.ui.theme import ChevronComboBox, line_icon
 
 ROLE = Qt.ItemDataRole.UserRole
 PAGE_COUNT_ROLE = int(ROLE) + 1

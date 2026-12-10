@@ -1,33 +1,33 @@
-"""FileMind's notification-area icon and native Qt menu."""
+"""SeekFolio's notification-area icon and native Qt menu."""
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPalette, QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QMenu, QVBoxLayout, QWidget, QWidgetAction
 
-from filemind.ui.theme import application_icon
+from seekfolio.ui.theme import application_icon
 
 _MENU_STYLE = """
-QMenu#FileMindTray {
+QMenu#SeekFolioTray {
     background: #fbfaf5;
     border: 1px solid #c8cec2;
     border-radius: 10px;
     padding: 5px;
     color: #1c3026;
 }
-QMenu#FileMindTray::item {
+QMenu#SeekFolioTray::item {
     padding: 8px 15px 8px 21px;
     border: 1px solid transparent;
     border-radius: 6px;
     min-height: 18px;
 }
-QMenu#FileMindTray::icon { left: 7px; }
-QMenu#FileMindTray::item:selected {
+QMenu#SeekFolioTray::icon { left: 7px; }
+QMenu#SeekFolioTray::item:selected {
     background: #e3ecde;
     border-color: #9cb698;
     color: #133b2c;
 }
-QMenu#FileMindTray::item:disabled { color: #68766b; }
-QMenu#FileMindTray::separator {
+QMenu#SeekFolioTray::item:disabled { color: #68766b; }
+QMenu#SeekFolioTray::separator {
     height: 1px;
     background: #d6dbd0;
     margin: 4px 9px;
@@ -78,9 +78,9 @@ def _action_icon(glyph: str, color: QColor) -> QIcon:
 class TrayMenu(QMenu):
     def __init__(self, parent: QWidget, icon: QIcon) -> None:
         super().__init__(parent)
-        self.setObjectName("FileMindTray")
+        self.setObjectName("SeekFolioTray")
         self.setMinimumWidth(224)
-        self.setAccessibleName("FileMind 托盘菜单")
+        self.setAccessibleName("SeekFolio 托盘菜单")
         self._state = ""
         self._high_contrast: bool | None = None
         self._toggle_icons: dict[bool, QIcon] = {}
@@ -97,7 +97,7 @@ class TrayMenu(QMenu):
         header.addWidget(logo)
         words = QVBoxLayout()
         words.setSpacing(2)
-        name = QLabel("FileMind")
+        name = QLabel("SeekFolio")
         name.setObjectName("TrayName")
         font = name.font()
         font.setFamily("Georgia")
@@ -115,11 +115,11 @@ class TrayMenu(QMenu):
         self.addAction(banner)
         # Skip the heading during keyboard navigation while retaining readable colors.
         heading.setEnabled(True)
-        self.open_window = self.addAction("打开 FileMind")
+        self.open_window = self.addAction("打开 SeekFolio")
         self.toggle_pause = self.addAction("暂停后台索引")
         self.refresh_index = self.addAction("立即刷新索引")
         self.addSeparator()
-        self.exit_app = self.addAction("退出 FileMind")
+        self.exit_app = self.addAction("退出 SeekFolio")
         self.setDefaultAction(self.open_window)
         self.set_high_contrast(False)
 

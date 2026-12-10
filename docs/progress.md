@@ -1,5 +1,15 @@
 # 进度与验收记录
 
+## 项目更名为 SeekFolio · 2026-12-10
+
+原名 FileMind 与 Microsoft Store 中的软件重名，项目改名为 SeekFolio。Python 包、命令、界面与托盘文字、本地通道和锁文件改用新名称。远程问答环境变量改为 `SEEKFOLIO_LLM_*`，安装版默认数据目录改为 `%LOCALAPPDATA%\SeekFolio`，GitHub 仓库改名为 `We1chan/SeekFolio`。以下早期记录保留当时实际执行的命令，其中的 `filemind` 和 `FILEMIND_*` 对应现在的 `seekfolio` 和 `SEEKFOLIO_*`。
+
+`AppPaths.adopt_legacy_database` 在打开资料库前合并旧数据库的 WAL，确认没有其他连接后把 `filemind.sqlite3` 改名为 `seekfolio.sqlite3`。仍有连接时提示先退出旧版，且不改动文件。桌面启动默认资料库时，旧的 `FileMind` 登录启动项会换成当前入口。
+
+在 Windows 11、Python 3.12 和 uv 环境中，`uv run --locked python -m seekfolio --check` 把 4,238,118,912 字节的实盘资料库原样改名，结构版本 9，FTS5 可用。`--enable-startup` 写入新的登录启动项并删除旧项，用户级 `FILEMIND_LLM_*` 已迁移为 `SEEKFOLIO_LLM_*`。新增用例覆盖旧数据库改名、数据库被占用时保留原文件以及登录启动项替换。pytest 70 项通过，真实模型用例因未设置 `SEEKFOLIO_TEST_MODEL` 跳过。Ruff 检查与格式检查、`uv lock --check` 以及源码包和 wheel 构建均通过。
+
+尚未验证：重新登录 Windows 后由新启动项拉起托盘，以及迁移环境变量后的远程问答调用。
+
 ## 检索高亮、非阻塞预览、图片直览与排版优化 · 2026-12-08
 
 修复 `ResultDelegate` 误用 FTS5 十六进制词项导致多词高亮失效的问题，新增明文分词高亮与命中窗口摘录提取，在结果卡片文件名、摘要及纯文本预览中分层高亮命中词，并修复图片画面标签和路径命中未在卡片正文区显示的问题。
@@ -197,4 +207,4 @@ Ruff 检查与格式检查、锁文件校验和源码包及 wheel 构建通过�
 | `uv build --no-sources` | 生成源码包和 wheel |
 | 文档链接 | 检查 21 个仓库内相对链接，目标文件均存在 |
 
-桌面基础分支经 [PR #1](https://github.com/We1chan/FileMind/pull/1) 合入 `main`，合并前后的 Windows CI 均通过。
+桌面基础分支经 [PR #1](https://github.com/We1chan/SeekFolio/pull/1) 合入 `main`，合并前后的 Windows CI 均通过。

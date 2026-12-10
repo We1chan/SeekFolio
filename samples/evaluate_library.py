@@ -9,10 +9,10 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from time import perf_counter
 
-from filemind.config import AppPaths
-from filemind.library import Library
-from filemind.search import Search, SearchMode
-from filemind.storage import LocalStore
+from seekfolio.config import AppPaths
+from seekfolio.library import Library
+from seekfolio.search import Search, SearchMode
+from seekfolio.storage import LocalStore
 
 
 class ReadOnlyStore(LocalStore):

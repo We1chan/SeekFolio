@@ -45,19 +45,25 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from filemind.config import AppPaths
-from filemind.continuous import ContinuousIndex
-from filemind.documents import EXTENSIONS, IMAGE_EXTENSIONS, MAX_FILE_BYTES, OCR_LOCATION_SUFFIX
-from filemind.image_labels import image_model_installed
-from filemind.library import DuplicateReport, FileAccessError, ImportReport, Library, suggested_tags
-from filemind.organize import OrganizationSnapshot
-from filemind.qa import Questions, RemoteSettings
-from filemind.search import MAX_QUERY_CHARS, Search
-from filemind.storage import FileRecord, LocalStore, Passage, Source, StorageStatus
-from filemind.ui.image_viewer import ImagePreview
-from filemind.ui.organization import TagDialog
-from filemind.ui.organize_page import OrganizePage
-from filemind.ui.pages import (
+from seekfolio.config import AppPaths
+from seekfolio.continuous import ContinuousIndex
+from seekfolio.documents import EXTENSIONS, IMAGE_EXTENSIONS, MAX_FILE_BYTES, OCR_LOCATION_SUFFIX
+from seekfolio.image_labels import image_model_installed
+from seekfolio.library import (
+    DuplicateReport,
+    FileAccessError,
+    ImportReport,
+    Library,
+    suggested_tags,
+)
+from seekfolio.organize import OrganizationSnapshot
+from seekfolio.qa import Questions, RemoteSettings
+from seekfolio.search import MAX_QUERY_CHARS, Search
+from seekfolio.storage import FileRecord, LocalStore, Passage, Source, StorageStatus
+from seekfolio.ui.image_viewer import ImagePreview
+from seekfolio.ui.organization import TagDialog
+from seekfolio.ui.organize_page import OrganizePage
+from seekfolio.ui.pages import (
     PAGE_COUNT_ROLE,
     PAGE_SIZE,
     ROLE,
@@ -69,10 +75,10 @@ from filemind.ui.pages import (
     file_origin,
     label,
 )
-from filemind.ui.pdf_reader import PdfReader
-from filemind.ui.theme import WINDOW_STYLE, NavigationDelegate, application_icon, line_icon
-from filemind.ui.tray import TrayMenu, tray_icon
-from filemind.windows import (
+from seekfolio.ui.pdf_reader import PdfReader
+from seekfolio.ui.theme import WINDOW_STYLE, NavigationDelegate, application_icon, line_icon
+from seekfolio.ui.tray import TrayMenu, tray_icon
+from seekfolio.windows import (
     CAPTION_BUTTON_WIDTH,
     CAPTION_HEIGHT,
     IntegratedCaption,
@@ -136,7 +142,7 @@ class _PreviewPayload:
 
 
 def _decode_qimage(data: bytes) -> QImage:
-    from filemind.ocr import OcrError, decode_image
+    from seekfolio.ocr import OcrError, decode_image
 
     try:
         rgb = decode_image(data)
@@ -166,7 +172,7 @@ class Task(QThread):
         except FileAccessError as error:
             self.error = str(error)
         except Exception:
-            logging.getLogger(__name__).exception("FileMind background task failed")
+            logging.getLogger(__name__).exception("SeekFolio background task failed")
             self.error = "任务未完成。请检查资料库路径和本地存储，再重试。"
 
 
@@ -218,7 +224,7 @@ class MainWindow(QMainWindow):
         self._search_split = [414, 586]
         self._frame = None
         self._caption_buttons = None
-        self.setWindowTitle("FileMind")
+        self.setWindowTitle("SeekFolio")
         self.setWindowIcon(application_icon())
         self.setMinimumSize(920, 580)
         self.setStyleSheet(WINDOW_STYLE)
@@ -416,7 +422,7 @@ class MainWindow(QMainWindow):
                 error=bool(self.monitor.error),
                 busy=self.task is not None,
             )
-            tooltip = f"FileMind · {text}"
+            tooltip = f"SeekFolio · {text}"
             if self.tray.toolTip() != tooltip:
                 self.tray.setToolTip(tooltip)
 
@@ -536,7 +542,7 @@ class MainWindow(QMainWindow):
         icon.setPixmap(self.windowIcon().pixmap(QSize(46, 46), self.devicePixelRatioF()))
         icon.setContentsMargins(15, 0, 0, 0)
         brand.addWidget(icon, alignment=Qt.AlignmentFlag.AlignLeft)
-        brand.addWidget(label("FileMind", "Brand"))
+        brand.addWidget(label("SeekFolio", "Brand"))
         layout.addLayout(brand)
         layout.addWidget(self.navigation, 1)
         return sidebar
@@ -1024,7 +1030,7 @@ class MainWindow(QMainWindow):
             try:
                 self.store.set_preference(LAST_PAGE, self._pending_page)
             except sqlite3.Error:
-                logging.getLogger(__name__).exception("Could not save FileMind navigation")
+                logging.getLogger(__name__).exception("Could not save SeekFolio navigation")
             self._pending_page = None
         if self.task is not None:
             self.task.requestInterruption()
@@ -1060,7 +1066,7 @@ class MainWindow(QMainWindow):
                 try:
                     store.set_preference(LAST_PAGE, preference)
                 except sqlite3.Error:
-                    logging.getLogger(__name__).exception("Could not save FileMind navigation")
+                    logging.getLogger(__name__).exception("Could not save SeekFolio navigation")
             if not load:
                 return None
             revision = store.catalog_revision

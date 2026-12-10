@@ -10,7 +10,8 @@ import pytest
 from PIL import Image
 from pypdf import PdfWriter
 
-from filemind.documents import (
+from samples.materialize import write_pdf, write_sample
+from seekfolio.documents import (
     OCR_COMPATIBLE_PARSER_VERSION,
     OCR_PARSER_VERSION,
     DocumentError,
@@ -19,18 +20,17 @@ from filemind.documents import (
     Section,
     _pdf_document,
 )
-from filemind.library import FileAccessError, Library
-from filemind.qa import Questions
-from filemind.search import Search
-from filemind.storage import SearchScope
-from filemind.text_index import (
+from seekfolio.library import FileAccessError, Library
+from seekfolio.qa import Questions
+from seekfolio.search import Search
+from seekfolio.storage import SearchScope
+from seekfolio.text_index import (
     PASSAGE_TOKENS,
     bge_tokenizer,
     highlight_pattern,
     highlight_terms,
     matched_excerpt,
 )
-from samples.materialize import write_pdf, write_sample
 
 
 def test_batch_parser_reuses_process_and_recovers_after_timeout(
@@ -58,7 +58,7 @@ def test_batch_parser_reuses_process_and_recovers_after_timeout(
             return b""
 
         with monkeypatch.context() as patch:
-            patch.setattr("filemind.documents.OCR_PARSE_TIMEOUT", 0.1)
+            patch.setattr("seekfolio.documents.OCR_PARSE_TIMEOUT", 0.1)
             patch.setattr(parser, "_exchange", wait_until_killed)
             with pytest.raises(DocumentError, match="解析超过"):
                 parser.parse(pdf.read_bytes(), ".pdf")
@@ -179,7 +179,7 @@ def test_pdf_ocr_limit_retains_native_text(
         writer.append(BytesIO(raster.getvalue()))
         writer.write(mixed)
 
-    monkeypatch.setattr("filemind.documents.PDF_OCR_SECONDS", 0)
+    monkeypatch.setattr("seekfolio.documents.PDF_OCR_SECONDS", 0)
     parsed = _pdf_document(mixed.getvalue())
     assert [section.location for section in parsed.sections] == ["第 1 页"]
     assert "Native searchable heading" in parsed.sections[0].text
@@ -258,7 +258,7 @@ def test_image_labels_backfill_preserves_ocr_and_replaces_stale_labels(
         connection.execute("PRAGMA user_version = 8")
     library.store.initialize()
 
-    monkeypatch.setattr("filemind.library.image_model_installed", lambda _: True)
+    monkeypatch.setattr("seekfolio.library.image_model_installed", lambda _: True)
     calls = []
 
     def labels_only(parser: DocumentParser, data: bytes) -> ParsedDocument:
@@ -384,7 +384,7 @@ def test_linked_refresh_checks_content_and_defers_missing_cleanup(
 def test_linked_exclusions_prune_existing_records_and_keep_shared_documents(
     library: Library, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from filemind import library as library_module
+    from seekfolio import library as library_module
 
     root = tmp_path / "Drive"
     cache = root / "Tool" / "CACHE"
@@ -555,9 +555,9 @@ def test_retries_a_failed_parse_and_uses_actual_wordpiece_boundaries(
 
 
 def test_real_model_supports_semantic_and_hybrid_search(library: Library, tmp_path: Path) -> None:
-    model_path = os.environ.get("FILEMIND_TEST_MODEL")
+    model_path = os.environ.get("SEEKFOLIO_TEST_MODEL")
     if not model_path:
-        pytest.skip("Set FILEMIND_TEST_MODEL to the verified BGE ONNX model")
+        pytest.skip("Set SEEKFOLIO_TEST_MODEL to the verified BGE ONNX model")
     expected, other = tmp_path / "books.txt", tmp_path / "sports.txt"
     expected.write_text("其他读者预约的图书不可延长借期。", encoding="utf-8")
     other.write_text("五人制足球每队有一名守门员。", encoding="utf-8")
@@ -588,7 +588,7 @@ def test_highlight_terms_and_matched_excerpt_window() -> None:
 def test_preview_snapshot_reads_pdf_once(
     library: Library, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import filemind.library as library_module
+    import seekfolio.library as library_module
 
     source = tmp_path / "single-read.pdf"
     write_pdf(source, ["SingleReadPage"])

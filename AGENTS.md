@@ -1,10 +1,10 @@
 # AGENTS.md
 
-FileMind 是《智能软件工程》课程项目，面向大学生和个人用户。交付 Windows 桌面应用，支持按内容找文件、定位原文、带引用问答和整理受管文件。
+SeekFolio 是《智能软件工程》课程项目，面向大学生和个人用户。交付 Windows 桌面应用，支持按内容找文件、定位原文、带引用问答和整理受管文件。
 
 ## 开发与版本
 
-- 使用 Python 3.12、PySide6 Qt Widgets、SQLite 和 uv。应用源码在 `src/filemind/`，测试在 `tests/`。界面负责交互和状态展示，耗时解析、索引和模型调用放在后台应用服务。
+- 使用 Python 3.12、PySide6 Qt Widgets、SQLite 和 uv。应用源码在 `src/seekfolio/`，测试在 `tests/`。界面负责交互和状态展示，耗时解析、索引和模型调用放在后台应用服务。
 - 框架阶段建立桌面入口和本地存储。先完成 P0 的导入、索引、检索、预览和问答，再完成 P1 的标签、完全重复检测和安全整理。当前状态和验收证据见 [开发进度](docs/progress.md)。
 - 本地只保留 `main`，后续开发直接在 `main` 修改、验证和提交。依赖变更同时维护 `pyproject.toml` 和 `uv.lock`。按 [开发与版本管理](docs/development.md) 和 [文档索引](docs/README.md) 更新受影响的需求、架构、进度和变更日志。
 - 所有提交标题使用 Conventional Commits 格式 `<类型>: <简述>`。按变更内容选择类型，例如 `feat: 添加文件检索`、`fix: 修复重复结果`、`docs: 更新验收记录`。
@@ -21,6 +21,6 @@ FileMind 是《智能软件工程》课程项目，面向大学生和个人用�
 
 ## 运行与验收
 
-- 安装使用 `uv sync --locked`，启动使用 `uv run --locked filemind`。
+- 安装使用 `uv sync --locked`，启动使用 `uv run --locked seekfolio`。
 - 执行 `uv run --locked ruff check .`、`uv run --locked ruff format --check .`、`uv run --locked pytest` 和 `uv build --no-sources`。桌面诊断命令见 [README](README.md)。
 - [需求与验收](docs/requirements.md) 定义后续样例、检索评测和桌面端到端流程。每阶段记录实际结果，标明尚未验证的项目。

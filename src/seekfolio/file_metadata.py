@@ -7,8 +7,8 @@ from pathlib import Path
 from threading import Timer
 from zipfile import BadZipFile, ZipFile
 
-from filemind.documents import ARCHIVE_EXTENSIONS, DocumentError, Section
-from filemind.windows import archive_console_encoding
+from seekfolio.documents import ARCHIVE_EXTENSIONS, DocumentError, Section
+from seekfolio.windows import archive_console_encoding
 
 MAX_LIST_BYTES = 128 * 1024
 MAX_MEMBERS = 1_000

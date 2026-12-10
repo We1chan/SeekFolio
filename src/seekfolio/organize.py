@@ -10,7 +10,7 @@ from itertools import groupby
 from pathlib import Path, PureWindowsPath
 from uuid import uuid4
 
-from filemind.documents import (
+from seekfolio.documents import (
     ARCHIVE_EXTENSIONS,
     IMAGE_EXTENSIONS,
     MAX_FILE_BYTES,
@@ -18,7 +18,7 @@ from filemind.documents import (
     SLIDE_EXTENSIONS,
     WORD_EXTENSIONS,
 )
-from filemind.library import (
+from seekfolio.library import (
     FileAccessError,
     Library,
     _continue,
@@ -29,8 +29,8 @@ from filemind.library import (
     _require_directory,
     _stored_fingerprint,
 )
-from filemind.managed_move import locked_rename
-from filemind.storage import FileRecord, MoveItem, MovePlan, PlanSummary, move_digest
+from seekfolio.managed_move import locked_rename
+from seekfolio.storage import FileRecord, MoveItem, MovePlan, PlanSummary, move_digest
 
 ARCHIVE_ROOT = "整理"
 MAX_SNAPSHOT_DUPLICATE_GROUPS = 200

@@ -4,12 +4,12 @@ from pathlib import Path
 
 import pytest
 
-from filemind.config import AppPaths
-from filemind.documents import Section
-from filemind.library import FileAccessError, Library, suggested_tags
-from filemind.search import Search
-from filemind.storage import SCHEMA_VERSION, LocalStore, UnsupportedSchemaError
-from filemind.text_index import TextChunk
+from seekfolio.config import AppPaths
+from seekfolio.documents import Section
+from seekfolio.library import FileAccessError, Library, suggested_tags
+from seekfolio.search import Search
+from seekfolio.storage import SCHEMA_VERSION, LocalStore, UnsupportedSchemaError
+from seekfolio.text_index import TextChunk
 
 
 def test_initialization_and_preferences_survive_reopen(tmp_path: Path) -> None:
@@ -58,7 +58,7 @@ def test_first_index_commits_file_and_passages_together(library: Library) -> Non
 
 
 def test_newer_schema_is_rejected_without_changing_data(tmp_path: Path) -> None:
-    database = tmp_path / "filemind.sqlite3"
+    database = tmp_path / "seekfolio.sqlite3"
     newer_version = SCHEMA_VERSION + 1
     with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute("CREATE TABLE saved_data (content TEXT NOT NULL)")
@@ -74,7 +74,7 @@ def test_newer_schema_is_rejected_without_changing_data(tmp_path: Path) -> None:
 
 
 def test_migrates_foundation_database_with_existing_preference(tmp_path: Path) -> None:
-    database = tmp_path / "filemind.sqlite3"
+    database = tmp_path / "seekfolio.sqlite3"
     with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute("CREATE TABLE preferences (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
         connection.execute("INSERT INTO preferences VALUES ('last_page', 'search')")

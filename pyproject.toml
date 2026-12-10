@@ -1,5 +1,5 @@
 [project]
-name = "filemind"
+name = "seekfolio"
 version = "0.1.0.dev3"
 description = "Windows 桌面个人文件智能管理系统"
 readme = "README.md"
@@ -22,7 +22,7 @@ dependencies = [
 ]
 
 [project.gui-scripts]
-filemind = "filemind.__main__:main"
+seekfolio = "seekfolio.__main__:main"
 
 [dependency-groups]
 dev = [
