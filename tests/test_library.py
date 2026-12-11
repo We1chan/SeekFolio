@@ -564,9 +564,11 @@ def test_real_model_supports_semantic_and_hybrid_search(library: Library, tmp_pa
     library.import_files([expected, other])
     search = Search(library)
     search.semantic.path = Path(model_path)
+    query = "预订过的书还能续借吗"
     for mode in ("semantic", "hybrid"):
-        result = search.find("预订过的书还能续借吗", mode)
+        result = search.find(query, mode, SearchScope(extensions=(".txt", ".md")))
         assert result.mode == mode and result.hits[0].file.name == expected.name
+        assert not search.find(query, mode, SearchScope(extensions=(".pdf", ".docx"))).hits
 
 
 def test_highlight_terms_and_matched_excerpt_window() -> None:

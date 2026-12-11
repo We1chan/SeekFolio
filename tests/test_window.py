@@ -183,6 +183,86 @@ def test_first_search_after_mode_switch_replaces_multiple_results(
         close_window(window)
 
 
+def test_search_type_source_and_file_filters_refresh_results(
+    app: QApplication, tmp_path: Path
+) -> None:
+    paths = AppPaths.resolve(tmp_path / "app")
+    paths.prepare()
+    store = LocalStore(paths.database)
+    window = MainWindow(paths, store, store.initialize())
+    groups = {
+        "图片": (".png", ".jpeg"),
+        "文档": (".doc", ".pdf", ".md", ".txt"),
+        "表格": (".xls", ".xlsx"),
+        "PPT": (".ppt", ".pptm"),
+        "压缩文件": (".zip", ".tar.gz"),
+    }
+    folder = tmp_path / "linked"
+    folder.mkdir()
+    linked_names = {f"shared{ext}" for group in groups.values() for ext in group} | {"shared.exe"}
+    for name in linked_names:
+        (folder / name).touch()
+    managed = tmp_path / "shared-managed.txt"
+    managed.write_text("共享文件", encoding="utf-8")
+
+    try:
+        wait_for_task(window)
+        window.library.register_directory(folder)
+        source = store.sources()[0]
+        window.library.scan(source, lambda: False, catalog_only=True)
+        assert window.library.import_files([managed]).count == 1
+        window.show()
+        click_navigation(window, 1)
+        window._reload_library()
+        wait_for_task(window)
+        page = window.search_page
+        QTest.mouseClick(page.filter_button, Qt.MouseButton.LeftButton)
+        assert page.file_type.isVisible()
+        assert [page.file_type.itemText(i) for i in range(page.file_type.count())] == [
+            "全部类型",
+            *groups,
+        ]
+
+        def filenames() -> set[str]:
+            return {
+                page.results.item(i).data(Qt.ItemDataRole.UserRole).name
+                for i in range(page.results.count())
+            }
+
+        page.mode.setCurrentIndex(3)
+        page.query.setText("shared")
+        QTest.mouseClick(page.find_button, Qt.MouseButton.LeftButton)
+        wait_for_task(window)
+        all_names = filenames()
+        assert all_names == linked_names | {managed.name}
+
+        for title, extensions in groups.items():
+            page.file_type.setCurrentText(title)
+            wait_for_task(window)
+            expected = {f"shared{ext}" for ext in extensions}
+            if title == "文档":
+                expected.add(managed.name)
+            assert filenames() == expected
+
+        page.file_type.setCurrentText("文档")
+        wait_for_task(window)
+        source_index = page.source.findData(source.id)
+        assert source_index >= 0
+        page.source.setCurrentIndex(source_index)
+        wait_for_task(window)
+        assert filenames() == {f"shared{ext}" for ext in groups["文档"]}
+        sheet = next(file for file in store.files() if file.extension == ".xlsx")
+        page.set_file_scope((sheet.id,))
+        wait_for_task(window)
+        assert not filenames()
+        QTest.mouseClick(page.clear_scope_button, Qt.MouseButton.LeftButton)
+        wait_for_task(window)
+        assert filenames() == all_names
+        assert page.scope_banner.isHidden()
+    finally:
+        close_window(window)
+
+
 def test_library_filter_discards_a_slow_obsolete_query(
     app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -975,6 +1055,15 @@ def test_qa_clickable_citations_scope_banner_and_back_to_search(
         assert page.results.count() == 2
         assert page.answer.isHidden()
         assert page.back_to_search.isHidden()
+
+        page.ask_action.trigger()
+        wait_for_task(window)
+        page.file_type.setCurrentText("图片")
+        QTest.mouseClick(page.back_to_search, Qt.MouseButton.LeftButton)
+        wait_for_task(window)
+        assert page.results.count() == 0
+        assert page.note.text() == "未找到匹配文件。"
+        assert page.answer.isHidden()
     finally:
         close_window(window)
 

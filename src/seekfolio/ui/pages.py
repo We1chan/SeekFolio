@@ -2,10 +2,11 @@
 
 import html
 import re
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QUrl
+from PySide6.QtCore import QPointF, QRectF, QSignalBlocker, QSize, Qt, QUrl, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -42,7 +43,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from seekfolio.documents import EXTENSIONS
+from seekfolio.documents import (
+    ARCHIVE_EXTENSIONS,
+    DOCUMENT_EXTENSIONS,
+    IMAGE_EXTENSIONS,
+    PRESENTATION_EXTENSIONS,
+    SHEET_EXTENSIONS,
+)
 from seekfolio.qa import Answer, Citation, RemoteSettings
 from seekfolio.search import MAX_QUERY_CHARS, SearchMode, SearchResult
 from seekfolio.storage import FileRecord, LocalStore, SearchScope, Source, StorageStatus
@@ -452,7 +459,17 @@ class ResultDelegate(QStyledItemDelegate):
             layout.draw(painter, QPointF(0, 49 + 21 * index))
 
 
+@dataclass(frozen=True, slots=True)
+class _SearchView:
+    result: SearchResult
+    query: str
+    scope: SearchScope
+
+
 class SearchPage(QWidget):
+    search_requested = Signal(str)
+    scope_changed = Signal()
+
     def __init__(self) -> None:
         super().__init__()
         self.setObjectName("SearchWorkspace")
@@ -494,6 +511,8 @@ class SearchPage(QWidget):
         self.query.setMaxLength(MAX_QUERY_CHARS)
         self.find_button = button("检索", "FindContent")
         self.find_button.setProperty("primary", True)
+        self.find_button.clicked.connect(lambda: self.search_requested.emit(self.query.text()))
+        self.query.returnPressed.connect(lambda: self.search_requested.emit(self.query.text()))
         actions = QHBoxLayout()
         actions.setSpacing(10)
         actions.addWidget(field, 1)
@@ -506,11 +525,17 @@ class SearchPage(QWidget):
         self.mode.setAccessibleName("检索模式")
         for key, name in MODE.items():
             self.mode.addItem(name, key)
-        self.extension = QComboBox()
-        self.extension.setAccessibleName("按格式筛选")
-        self.extension.addItem("全部格式", None)
-        for extension in EXTENSIONS:
-            self.extension.addItem(extension[1:].upper(), extension)
+        self.file_type = QComboBox()
+        self.file_type.setAccessibleName("按文件类型筛选")
+        self.file_type.addItem("全部类型")
+        for title, extensions in (
+            ("图片", IMAGE_EXTENSIONS),
+            ("文档", DOCUMENT_EXTENSIONS),
+            ("表格", SHEET_EXTENSIONS),
+            ("PPT", PRESENTATION_EXTENSIONS),
+            ("压缩文件", ARCHIVE_EXTENSIONS),
+        ):
+            self.file_type.addItem(title, extensions)
         self.source = QComboBox()
         self.source.setAccessibleName("按来源筛选")
         self.source.addItem("全部来源", None)
@@ -520,8 +545,7 @@ class SearchPage(QWidget):
         self.scope_button.setAccessibleName("选择检索和问答范围")
         self.file_ids: tuple[int, ...] | None = None
         self._scope_hint = ""
-        self._saved_search: SearchResult | None = None
-        self._saved_query = ""
+        self._saved_search: _SearchView | None = None
         filters = QHBoxLayout()
         filters.setSpacing(8)
         mode_menu = button("检索模式", "SearchModeMenu")
@@ -560,7 +584,7 @@ class SearchPage(QWidget):
         self.ask_button.clicked.connect(self.ask_action.trigger)
         self.filter_button = button("筛选", "ToolbarPill")
         self.filter_button.setCheckable(True)
-        self.filter_button.setAccessibleName("展开格式、来源与文件范围筛选")
+        self.filter_button.setAccessibleName("展开文件类型、来源与文件范围筛选")
         self.filter_button.toggled.connect(options.setChecked)
         options.toggled.connect(self.filter_button.setChecked)
         filters.addWidget(self.ask_button)
@@ -569,13 +593,13 @@ class SearchPage(QWidget):
         advanced_row = QHBoxLayout(advanced)
         advanced_row.setContentsMargins(0, 2, 0, 0)
         advanced_row.setSpacing(8)
-        for widget in (self.extension, self.source, self.scope_button):
+        for widget in (self.file_type, self.source, self.scope_button):
             advanced_row.addWidget(widget)
         advanced_row.addStretch()
         options.toggled.connect(advanced.setVisible)
         advanced.hide()
-        self.extension.currentIndexChanged.connect(self.update_scope_banner)
-        self.source.currentIndexChanged.connect(self.update_scope_banner)
+        self.file_type.currentIndexChanged.connect(self._on_scope_changed)
+        self.source.currentIndexChanged.connect(self._on_scope_changed)
 
         self.scope_banner = QFrame()
         self.scope_banner.setObjectName("ScopeBanner")
@@ -624,7 +648,7 @@ class SearchPage(QWidget):
         self.sort.setObjectName("ResultSort")
         self.sort.setAccessibleName("检索结果排序")
         self.sort.addItems(["按相关度排序", "按文件名排序", "按修改时间排序"])
-        self.last_search = None
+        self.last_search: _SearchView | None = None
         self.sort.currentIndexChanged.connect(self._sort_changed)
         self.sort.hide()
         summary_row.addWidget(self.sort)
@@ -668,18 +692,23 @@ class SearchPage(QWidget):
             key for _, key in items
         ]:
             return
-        self.source.clear()
-        for name, key in items:
-            self.source.addItem(name, key)
-        self.source.setCurrentIndex(max(0, self.source.findData(current)))
+        with QSignalBlocker(self.source):
+            self.source.clear()
+            for name, key in items:
+                self.source.addItem(name, key)
+            self.source.setCurrentIndex(max(0, self.source.findData(current)))
+        if self.source.currentData() != current:
+            self._on_scope_changed()
+        else:
+            self.update_scope_banner()
 
     def filters(self) -> tuple[SearchMode, SearchScope]:
         source = self.source.currentData()
         return self.mode.currentData(), SearchScope(
-            self.extension.currentData(),
-            source if isinstance(source, str) else None,
-            self.file_ids,
+            source=source if isinstance(source, str) else None,
+            file_ids=self.file_ids,
             source_id=source if isinstance(source, int) else None,
+            extensions=tuple(self.file_type.currentData() or ()),
         )
 
     def choose_scope(self, store: LocalStore) -> None:
@@ -738,20 +767,27 @@ class SearchPage(QWidget):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.set_file_scope(tuple(sorted(selected)) or None)
 
-    def set_file_scope(self, file_ids: tuple[int, ...] | None, label_hint: str = "") -> None:
+    def set_file_scope(
+        self, file_ids: tuple[int, ...] | None, label_hint: str = "", *, refresh: bool = True
+    ) -> None:
+        changed = self.file_ids != (file_ids or None)
         self.file_ids = file_ids or None
         self._scope_hint = label_hint if self.file_ids else ""
         self.scope_button.setText(f"指定 {len(self.file_ids)} 份" if self.file_ids else "全部文件")
         self.update_scope_banner()
+        if refresh and changed:
+            self.scope_changed.emit()
 
     def clear_scope(self) -> None:
-        self.extension.blockSignals(True)
-        self.source.blockSignals(True)
-        self.extension.setCurrentIndex(0)
-        self.source.setCurrentIndex(0)
-        self.extension.blockSignals(False)
-        self.source.blockSignals(False)
-        self.set_file_scope(None)
+        with QSignalBlocker(self.file_type), QSignalBlocker(self.source):
+            self.file_type.setCurrentIndex(0)
+            self.source.setCurrentIndex(0)
+        self.set_file_scope(None, refresh=False)
+        self.scope_changed.emit()
+
+    def _on_scope_changed(self) -> None:
+        self.update_scope_banner()
+        self.scope_changed.emit()
 
     def update_scope_banner(self) -> None:
         parts = []
@@ -760,8 +796,8 @@ class SearchPage(QWidget):
                 parts.append(f"限定文件：{self._scope_hint}")
             else:
                 parts.append(f"限定 {len(self.file_ids)} 份文件")
-        if self.extension.currentData() is not None:
-            parts.append(f"格式：{self.extension.currentText()}")
+        if self.file_type.currentIndex() > 0:
+            parts.append(f"类型：{self.file_type.currentText()}")
         if self.source.currentData() is not None:
             parts.append(f"来源：{self.source.currentText()}")
         if parts:
@@ -786,23 +822,23 @@ class SearchPage(QWidget):
     def restore_saved_search(self) -> None:
         if self._saved_search is None:
             return
-        saved, saved_query = self._saved_search, self._saved_query
-        self._saved_search = None
-        if saved_query:
-            self.query.setText(saved_query)
-        self.show_search(saved)
+        saved = self._saved_search
+        self.query.setText(saved.query)
+        if self.filters()[1] == saved.scope:
+            self._show_search(saved)
+        else:
+            self.search_requested.emit(saved.query)
 
     def _sort_changed(self, index: int) -> None:
         self.sort.setFixedWidth(136 if index == 2 else 120)
         if self.last_search is not None:
-            self.show_search(self.last_search)
+            self._show_search(self.last_search)
 
     def clear_results(self, *, keep_saved_search: bool = False) -> None:
         if keep_saved_search and self.last_search is not None:
             self._saved_search = self.last_search
         elif not keep_saved_search:
             self._saved_search = None
-            self._saved_query = ""
         self.last_search = None
         self.sort.hide()
         self.back_to_search.hide()
@@ -813,11 +849,14 @@ class SearchPage(QWidget):
         self.answer.hide()
         self.note.clear()
 
-    def show_search(self, result: SearchResult) -> None:
+    def show_search(self, result: SearchResult, query: str, scope: SearchScope) -> None:
+        self._show_search(_SearchView(result, query, scope))
+
+    def _show_search(self, view: _SearchView) -> None:
         self.clear_results()
-        self._saved_query = self.query.text().strip()
-        self.result_delegate.set_query(self.query.text().strip(), segment=result.mode != "filename")
-        self.last_search = result
+        self.last_search = view
+        result = view.result
+        self.result_delegate.set_query(view.query, segment=result.mode != "filename")
         self.sort.setVisible(bool(result.hits))
         summary = f"找到 {len(result.hits)} 个相关文件" if result.hits else "未找到匹配文件。"
         self.note.setText(" ".join(filter(None, (summary, result.notice))))

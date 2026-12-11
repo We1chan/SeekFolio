@@ -12,11 +12,11 @@ from uuid import uuid4
 
 from seekfolio.documents import (
     ARCHIVE_EXTENSIONS,
+    DOCUMENT_EXTENSIONS,
     IMAGE_EXTENSIONS,
     MAX_FILE_BYTES,
+    PRESENTATION_EXTENSIONS,
     SHEET_EXTENSIONS,
-    SLIDE_EXTENSIONS,
-    WORD_EXTENSIONS,
 )
 from seekfolio.library import (
     FileAccessError,
@@ -36,9 +36,9 @@ ARCHIVE_ROOT = "整理"
 MAX_SNAPSHOT_DUPLICATE_GROUPS = 200
 MAX_SNAPSHOT_DUPLICATE_CHECKS = 1_500
 _GROUPS = (
-    ("文档", (".pdf", ".doc", ".txt", ".md", *WORD_EXTENSIONS)),
+    ("文档", DOCUMENT_EXTENSIONS),
     ("表格", SHEET_EXTENSIONS),
-    ("演示文稿", (".ppt", *SLIDE_EXTENSIONS)),
+    ("演示文稿", PRESENTATION_EXTENSIONS),
     ("图片", IMAGE_EXTENSIONS),
     ("压缩包", ARCHIVE_EXTENSIONS),
     ("应用程序", (".exe",)),

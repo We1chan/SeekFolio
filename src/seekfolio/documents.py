@@ -27,18 +27,16 @@ LEGACY_OFFICE_EXTENSIONS = (".doc", ".ppt")
 SHEET_EXTENSIONS = (".xlsx", ".xls", ".xlsm", ".xlsb")
 ARCHIVE_EXTENSIONS = (".zip", ".7z", ".rar", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2")
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
+DOCUMENT_EXTENSIONS = (".pdf", ".doc", ".txt", ".md", *WORD_EXTENSIONS)
+PRESENTATION_EXTENSIONS = (".ppt", *SLIDE_EXTENSIONS)
 OCR_EXTENSIONS = (".pdf", *IMAGE_EXTENSIONS)
 OCR_COMPATIBLE_PARSER_VERSION = 2
 OCR_PARSER_VERSION = 3
 OCR_LOCATION_SUFFIX = " · OCR"
 TEXT_EXTENSIONS = (
-    ".pdf",
-    *WORD_EXTENSIONS,
-    *SLIDE_EXTENSIONS,
+    *DOCUMENT_EXTENSIONS,
+    *PRESENTATION_EXTENSIONS,
     *SHEET_EXTENSIONS,
-    *LEGACY_OFFICE_EXTENSIONS,
-    ".md",
-    ".txt",
     *IMAGE_EXTENSIONS,
 )
 EXTENSIONS = (*TEXT_EXTENSIONS, *ARCHIVE_EXTENSIONS, ".exe")

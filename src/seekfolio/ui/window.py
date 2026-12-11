@@ -58,7 +58,7 @@ from seekfolio.library import (
 )
 from seekfolio.organize import OrganizationSnapshot
 from seekfolio.qa import Questions, RemoteSettings
-from seekfolio.search import MAX_QUERY_CHARS, Search
+from seekfolio.search import MAX_QUERY_CHARS, Search, SearchResult
 from seekfolio.storage import FileRecord, LocalStore, Passage, Source, StorageStatus
 from seekfolio.text_index import highlight_terms
 from seekfolio.ui.image_viewer import ImagePreview
@@ -661,8 +661,8 @@ class MainWindow(QMainWindow):
         self.tags_button.clicked.connect(self._edit_tags)
 
         search = self.search_page
-        search.find_button.clicked.connect(lambda: self._search(False))
-        search.query.returnPressed.connect(lambda: self._search(False))
+        search.search_requested.connect(lambda query: self._search(False, query=query))
+        search.scope_changed.connect(self._search_scope_changed)
         search.ask_action.triggered.connect(lambda: self._search(True))
         search.scope_button.clicked.connect(lambda: search.choose_scope(self.store))
         search.locate_action.triggered.connect(lambda: self._locate(self._result_file()))
@@ -670,7 +670,11 @@ class MainWindow(QMainWindow):
             lambda current, _: self.ask_file.setEnabled(current is not None)
         )
         search.results.currentItemChanged.connect(
-            lambda current, _: self._preview_citation(current) if current else None
+            lambda current, _: (
+                self._preview_citation(current)
+                if current is not None and self.pages.currentWidget() is search
+                else None
+            )
         )
         search.results.itemActivated.connect(self._preview_citation)
 
@@ -1463,13 +1467,21 @@ class MainWindow(QMainWindow):
 
         self._start(f"正在{action}…", execute, show, writes=True)
 
-    def _search(self, ask: bool) -> None:
+    def _search_scope_changed(self) -> None:
         page = self.search_page
-        query = page.query.text().strip()
+        if page.last_search is not None:
+            self._search(False, query=page.last_search.query)
+
+    def _search(self, ask: bool, *, query: str | None = None) -> None:
+        if self.task is not None or self.closing:
+            return
+        page = self.search_page
+        query = (page.query.text() if query is None else query).strip()
         if not query:
             page.query.setFocus()
             return
-        self._reset_detail()
+        if self.pages.currentWidget() is page:
+            self._reset_detail()
         page.clear_results(keep_saved_search=ask)
         mode, scope = page.filters()
         if ask:
@@ -1482,12 +1494,19 @@ class MainWindow(QMainWindow):
                 page.show_answer,
             )
         else:
+
+            def show(result: SearchResult) -> None:
+                if page.filters()[1] == scope:
+                    page.show_search(result, query, scope)
+                else:
+                    self._search(False, query=query)
+
             self._start(
                 "正在检索资料库…",
                 lambda stop: self.search.find(
                     query, mode, scope, cancelled=stop, wait_for_vectors=self.monitor is None
                 ),
-                page.show_search,
+                show,
             )
 
     def _preview_file(self) -> None:
@@ -1536,10 +1555,7 @@ class MainWindow(QMainWindow):
         question, accepted = QInputDialog.getText(self, "基于此文件提问", file.name)
         if not accepted or not question.strip():
             return
-        if page.last_search is not None:
-            page._saved_search = page.last_search
-            page._saved_query = page.query.text().strip()
-        page.set_file_scope((file.id,), file.name)
+        page.set_file_scope((file.id,), file.name, refresh=False)
         page.query.setText(question.strip())
         self._search(True)
 

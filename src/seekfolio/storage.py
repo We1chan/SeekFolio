@@ -278,6 +278,7 @@ class SearchScope:
     file_ids: tuple[int, ...] | None = None
     content_only: bool = False
     source_id: int | None = None
+    extensions: tuple[str, ...] = ()
 
     def clause(self, *, catalog: bool = False) -> tuple[str, list[str | int]]:
         if catalog:
@@ -290,6 +291,9 @@ class SearchScope:
         if self.extension is not None:
             conditions.append("f.extension = ?")
             parameters.append(self.extension)
+        if self.extensions:
+            conditions.append(f"f.extension IN ({','.join('?' for _ in self.extensions)})")
+            parameters.extend(self.extensions)
         if self.source == "managed":
             conditions.append("f.source_id IS NULL")
         elif self.source == "linked":
