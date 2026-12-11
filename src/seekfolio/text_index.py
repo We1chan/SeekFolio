@@ -31,6 +31,10 @@ _TECHNICAL = re.compile(
 _STOP_WORDS = frozenset(
     "的 了 是 吗 什么 请 如何 怎么 哪些 可以 为 与 和 在 该 有 一种 需要".split()
 )
+_QUERY_STOP_WORDS = _STOP_WORDS | frozenset(
+    "呢 吧 啊 呀 怎样 哪个 哪里 哪儿 为什么 为啥 能否 能不能 还能 及 或 把 被 从 到 对 于 这 那 "
+    "一个 一些 想要 帮我 查找 找一下 找一张 找 一下 关于 相关 东西 多久 多少 去 后 时 人".split()
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +82,14 @@ def keyword_terms(text: str, *, precise: bool = False) -> Iterator[str]:
 
 
 def significant_terms(query: str) -> tuple[str, ...]:
+    folded = query.casefold()
+    filtered = [
+        "t" + word.encode("utf-8").hex()
+        for word in _terms(folded, precise=True)
+        if word not in _QUERY_STOP_WORDS and any(character.isalnum() for character in word)
+    ]
+    if filtered:
+        return tuple(dict.fromkeys(filtered))[:64]
     return tuple(dict.fromkeys(keyword_terms(query, precise=True)))[:64]
 
 
@@ -88,15 +100,15 @@ def highlight_terms(query: str, *, segment: bool = True) -> tuple[str, ...]:
     candidates: list[str] = [cleaned]
     for piece in cleaned.replace("/", " ").replace("\\", " ").split():
         folded = piece.casefold()
-        if folded not in _STOP_WORDS and any(character.isalnum() for character in piece):
+        if folded not in _QUERY_STOP_WORDS and any(character.isalnum() for character in piece):
             candidates.append(piece)
     for piece in cleaned.split():
         folded = piece.casefold()
-        if folded not in _STOP_WORDS and any(character.isalnum() for character in piece):
+        if folded not in _QUERY_STOP_WORDS and any(character.isalnum() for character in piece):
             candidates.append(piece)
     if segment:
         for word in _terms(cleaned.casefold(), precise=True):
-            if word not in _STOP_WORDS and any(character.isalnum() for character in word):
+            if word not in _QUERY_STOP_WORDS and any(character.isalnum() for character in word):
                 candidates.append(word)
     seen: set[str] = set()
     ordered: list[str] = []

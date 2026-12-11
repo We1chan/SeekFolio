@@ -20,7 +20,7 @@ from seekfolio.documents import (
 from seekfolio.image_labels import image_label_keywords
 from seekfolio.text_index import TextChunk, catalog_terms, significant_terms
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 OFFICE_PARSER_VERSION = 1
 RECHUNKED_EXTENSIONS = (*WORD_EXTENSIONS, *SHEET_EXTENSIONS, *LEGACY_OFFICE_EXTENSIONS)
 _LIBRARY_SCHEMA = (
@@ -144,6 +144,7 @@ class FileRecord:
     parser_version: int = 0
     image_label_version: int = 0
     image_labels: str = ""
+    ocr_pending_pages: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -440,6 +441,12 @@ class LocalStore:
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS image_label_terms_by_file ON image_label_terms(file_id)"
                 )
+            if schema_version < 10:
+                columns = {row[1] for row in connection.execute("PRAGMA table_info(files)")}
+                if "ocr_pending_pages" not in columns:
+                    connection.execute(
+                        "ALTER TABLE files ADD COLUMN ocr_pending_pages TEXT NOT NULL DEFAULT ''"
+                    )
             if schema_version < SCHEMA_VERSION:
                 connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             if not any(
@@ -921,7 +928,8 @@ class LocalStore:
                 """UPDATE files SET
                 version = version + (sha256 IS NOT ? OR ? IS NULL OR parser_version != ?),
                 sha256 = ?, parser_version = ?, size = ?, modified_ns = ?, changed_ns = ?,
-                identity = ?, status = 'pending', reason = '', image_label_version = 0, image_labels = ''
+                identity = ?, status = 'pending', reason = '', image_label_version = 0,
+                image_labels = '', ocr_pending_pages = ''
                 WHERE id = ? RETURNING version""",
                 (sha256, sha256, parser_version, sha256, parser_version, *fingerprint, file_id),
             ).fetchone()[0]
@@ -936,13 +944,16 @@ class LocalStore:
         reason: str,
         name_terms: str,
         sections: list[tuple[Section, list[TextChunk]]],
+        *,
+        ocr_pending_pages: str = "",
     ) -> None:
         with self._session(catalog_change=True) as connection:
             updated = connection.execute(
                 """UPDATE files SET version = 1, sha256 = ?, parser_version = ?, size = ?,
-                modified_ns = ?, changed_ns = ?, identity = ?, status = ?, reason = ?
+                modified_ns = ?, changed_ns = ?, identity = ?, status = ?, reason = ?,
+                ocr_pending_pages = ?
                 WHERE id = ? AND version = 0 AND status = 'pending' AND sha256 IS NULL""",
-                (sha256, parser_version, *fingerprint, status, reason, file_id),
+                (sha256, parser_version, *fingerprint, status, reason, ocr_pending_pages, file_id),
             )
             if updated.rowcount:
                 self._write_sections(connection, file_id, name_terms, sections)
@@ -955,13 +966,36 @@ class LocalStore:
         reason: str,
         name_terms: str,
         sections: list[tuple[Section, list[TextChunk]]],
+        *,
+        ocr_pending_pages: str = "",
     ) -> None:
         with self._session(catalog_change=True) as connection:
             updated = connection.execute(
-                "UPDATE files SET status = ?, reason = ? WHERE id = ? AND version = ? AND status = 'pending'",
-                (status, reason, file_id, version),
+                """UPDATE files SET status = ?, reason = ?, ocr_pending_pages = ?
+                WHERE id = ? AND version = ? AND status = 'pending'""",
+                (status, reason, ocr_pending_pages, file_id, version),
             )
             if updated.rowcount:
+                self._write_sections(connection, file_id, name_terms, sections)
+
+    def append_ocr_sections(
+        self,
+        file_id: int,
+        version: int,
+        sha256: str,
+        status: str,
+        reason: str,
+        name_terms: str,
+        sections: list[tuple[Section, list[TextChunk]]],
+        ocr_pending_pages: str,
+    ) -> None:
+        with self._session(catalog_change=True) as connection:
+            updated = connection.execute(
+                """UPDATE files SET status = ?, reason = ?, ocr_pending_pages = ?
+                WHERE id = ? AND version = ? AND sha256 = ? AND status IN ('ready', 'ocr')""",
+                (status, reason, ocr_pending_pages, file_id, version, sha256),
+            )
+            if updated.rowcount and sections:
                 self._write_sections(connection, file_id, name_terms, sections)
 
     def save_image_labels(
@@ -1181,18 +1215,23 @@ class LocalStore:
                         (fingerprint, *parameters, remaining),
                     )
                 )
-            return [
-                (
-                    chunk_id,
-                    (
-                        "\n".join(filter(None, (name[:100], heading[:100]))) + "\n"
-                        if parser_version == OFFICE_PARSER_VERSION
-                        else ""
-                    )
-                    + text[start:end],
+            results: list[tuple[int, str]] = []
+            for chunk_id, text, start, end, name, parser_version, heading in pending:
+                body = text[start:end]
+                head = heading.strip()[:100]
+                include_name = (
+                    parser_version == OFFICE_PARSER_VERSION
+                    or start > 0
+                    or any(ord(ch) > 127 for ch in name)
                 )
-                for chunk_id, text, start, end, name, parser_version, heading in pending
-            ]
+                prefix_parts = []
+                if include_name and name[:100]:
+                    prefix_parts.append(name[:100])
+                if head and head not in body[: len(head) + 12]:
+                    prefix_parts.append(head)
+                prefix = "\n".join(prefix_parts)
+                results.append((chunk_id, f"{prefix}\n{body}" if prefix else body))
+            return results
 
     def set_embeddings(self, fingerprint: str, vectors: list[tuple[bytes, int]]) -> None:
         changes = _VectorChanges(updated=tuple(chunk_id for _, chunk_id in vectors))
@@ -1215,7 +1254,14 @@ class LocalStore:
                     JOIN chunks c INDEXED BY chunks_section ON c.section_id = s.id
                     WHERE d.sha256 IS NOT NULL AND d.sha256 = f.sha256 AND d.id != f.id
                       AND d.extension = f.extension AND d.parser_version = f.parser_version
-                      AND (f.parser_version != ? OR d.name = f.name)
+                      AND (
+                          d.name = f.name
+                          OR (
+                              f.parser_version != ?
+                              AND p.start = 0
+                              AND NOT (f.name GLOB '*[^ -~]*' OR d.name GLOB '*[^ -~]*')
+                          )
+                      )
                       AND s.location = original.location AND s.heading = original.heading
                       AND s.text = original.text AND c.start = p.start AND c.end = p.end
                       AND c.model_fingerprint = ? AND c.vector IS NOT NULL
@@ -1228,17 +1274,24 @@ class LocalStore:
             return {chunk_id: vector for chunk_id, vector in rows if vector is not None}
 
     def embeddings(
-        self, fingerprint: str, scope: SearchScope, *, chunk_ids: list[int] | None = None
+        self,
+        fingerprint: str | tuple[str, ...],
+        scope: SearchScope,
+        *,
+        chunk_ids: list[int] | None = None,
     ) -> Iterator[tuple[int, int, bytes]]:
         clause, parameters = scope.clause()
+        fingerprints = (fingerprint,) if isinstance(fingerprint, str) else fingerprint
+        fp_placeholders = ",".join("?" for _ in fingerprints)
         if chunk_ids is not None:
             clause += " AND c.id IN (SELECT value FROM json_each(?))"
             parameters.append(json.dumps(chunk_ids))
         with self._session() as connection:
             rows = connection.execute(
                 f"""SELECT f.id, c.id, c.vector {_PASSAGES}
-                WHERE c.model_fingerprint = ? AND c.vector IS NOT NULL AND {clause} ORDER BY c.id""",
-                (fingerprint, *parameters),
+                WHERE c.model_fingerprint IN ({fp_placeholders}) AND c.vector IS NOT NULL
+                  AND {clause} ORDER BY c.id""",
+                (*fingerprints, *parameters),
             )
             yield from map(tuple, rows)
 

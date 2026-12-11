@@ -28,12 +28,15 @@ MODEL_URL = (
 )
 MODEL_SHA256 = "69a0b846f4f116b5e6aabf9546ea6754d02264f3211a13a1bd69b31b8040749a"
 MODEL_BYTES = 94_851_877
-FINGERPRINT = f"{MODEL_ID}:{MODEL_SHA256}:cls-f32-v1"
+LEGACY_FINGERPRINT = f"{MODEL_ID}:{MODEL_SHA256}:cls-f32-v1"
+FINGERPRINT = f"{MODEL_ID}:{MODEL_SHA256}:cls-f32-v2"
+READ_FINGERPRINTS = (FINGERPRINT, LEGACY_FINGERPRINT)
 DIMENSIONS = 512
 RANK_BATCH = 2048
 RANK_LIMIT = 3000
 VECTOR_CACHE_BYTES = 640 * 1024 * 1024
 MIN_COSINE = 0.53
+HYBRID_MIN_COSINE = 0.48
 CPU_PROVIDER = "CPUExecutionProvider"
 GPU_PROVIDER = "DmlExecutionProvider"
 _QUERY_PREFIX = "为这个句子生成表示以用于检索相关文章："
@@ -193,6 +196,22 @@ class SemanticIndex:
         *,
         populate: bool = True,
     ) -> list[tuple[int, int]]:
+        return [
+            (file_id, chunk_id)
+            for file_id, chunk_id, _ in self.rank_scored(
+                query, scope, cancelled, populate=populate, min_cosine=MIN_COSINE
+            )
+        ]
+
+    def rank_scored(
+        self,
+        query: str,
+        scope: SearchScope,
+        cancelled: Callable[[], bool],
+        *,
+        populate: bool = True,
+        min_cosine: float = MIN_COSINE,
+    ) -> list[tuple[int, int, float]]:
         model = self._load()
         import numpy as np
 
@@ -207,7 +226,7 @@ class SemanticIndex:
             with closing(self._vector_blocks(scope, cancelled)) as blocks:
                 for block in blocks:
                     similarities = np.einsum("ij,j->i", block.matrix, target)
-                    selected = np.flatnonzero(similarities >= MIN_COSINE)
+                    selected = np.flatnonzero(similarities >= min_cosine)
                     yield from zip(
                         map(float, -similarities[selected]),
                         (block.chunks[i] for i in selected),
@@ -218,7 +237,11 @@ class SemanticIndex:
         with closing(scores()) as rows:
             best = heapq.nsmallest(RANK_LIMIT, rows)
         self.error = ""
-        return [] if cancelled() else [(file_id, chunk_id) for _, chunk_id, file_id in best]
+        return (
+            []
+            if cancelled()
+            else [(file_id, chunk_id, -neg_score) for neg_score, chunk_id, file_id in best]
+        )
 
     def _vector_blocks(
         self, scope: SearchScope, cancelled: Callable[[], bool]
@@ -285,7 +308,7 @@ class SemanticIndex:
     ) -> Iterator[_VectorBlock]:
         import numpy as np
 
-        with closing(self.store.embeddings(FINGERPRINT, scope, chunk_ids=chunk_ids)) as rows:
+        with closing(self.store.embeddings(READ_FINGERPRINTS, scope, chunk_ids=chunk_ids)) as rows:
             while not cancelled() and (batch := list(islice(rows, RANK_BATCH))):
                 files, chunks, vectors = zip(*batch, strict=True)
                 matrix = np.frombuffer(b"".join(vectors), dtype="<f4").reshape(-1, DIMENSIONS)

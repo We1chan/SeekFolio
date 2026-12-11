@@ -668,7 +668,64 @@ class Library:
                 raise FileAccessError("此文件在中断的整理计划中，请先核对其路径。")
             file = self.store.file(file_id) or file
             with closing(self._document_parser()) as parser:
+                if file.extension == ".pdf" and file.ocr_pending_pages and file.sha256 is not None:
+                    try:
+                        path = self.path_for(file)
+                        info = self._file_info(file, path)
+                        if self._continue_pdf_ocr(file, parser, path, info):
+                            return
+                    except (OSError, FileAccessError):
+                        pass
                 self._index(file, parser, force=True, missing_allowed=file.source_id is None)
+
+    @staticmethod
+    def _format_pending_pages(pages: tuple[int, ...]) -> str:
+        return ",".join(str(page) for page in pages)
+
+    @staticmethod
+    def _parse_pending_pages(value: str) -> tuple[int, ...]:
+        if not value:
+            return ()
+        return tuple(int(item) for item in value.split(",") if item.isdigit())
+
+    def _continue_pdf_ocr(
+        self,
+        file: FileRecord,
+        parser: DocumentParser,
+        path: Path,
+        info: os.stat_result,
+        data: bytes | None = None,
+    ) -> bool:
+        pending = self._parse_pending_pages(file.ocr_pending_pages)
+        if (
+            file.extension != ".pdf"
+            or not pending
+            or file.sha256 is None
+            or file.status not in {"ready", "ocr"}
+        ):
+            return False
+        try:
+            if data is None:
+                data = _read(path, info)
+            if hashlib.sha256(data).hexdigest() != file.sha256:
+                return False
+            parsed = parser.ocr_pdf_pages(data, pending)
+            sections = [(section, split_section(section)) for section in parsed.sections]
+            sections = [(section, chunks) for section, chunks in sections if chunks]
+            if _fingerprint(self._file_info(file, path)) != _fingerprint(info):
+                return False
+        except (DocumentError, FileAccessError, OSError):
+            return False
+        name_terms = " ".join(keyword_terms(file.name))
+        next_pending = self._format_pending_pages(parsed.pending_ocr_pages)
+        status = "ready" if (sections or file.status == "ready") else "ocr"
+        reason = parsed.notice
+        if status == "ocr" and not reason:
+            reason = "PDF 未提取或识别到可索引文字。"
+        self.store.append_ocr_sections(
+            file.id, file.version, file.sha256, status, reason, name_terms, sections, next_pending
+        )
+        return True
 
     def _backfill_image_labels(
         self,
@@ -750,6 +807,7 @@ class Library:
             and signature == _stored_fingerprint(file)
         ):
             self._backfill_image_labels(file, parser, path, info)
+            self._continue_pdf_ocr(file, parser, path, info)
             return True
         sha = None
         if not metadata:
@@ -769,6 +827,7 @@ class Library:
             if signature != _stored_fingerprint(file):
                 self.store.update_file_stat(file.id, signature)
             self._backfill_image_labels(file, parser, path, info, data)
+            self._continue_pdf_ocr(file, parser, path, info, data)
             return True
 
         # A new file has no passages to invalidate. Its first fingerprint and text can commit together.
@@ -781,6 +840,7 @@ class Library:
         name_terms = " ".join(keyword_terms(file.name))
         status, reason = "ready", ""
         image_labels = None
+        pending_ocr = ""
         try:
             if metadata:
                 raw = file_metadata(path, file.extension)
@@ -793,6 +853,7 @@ class Library:
                 parsed = parser.parse(data, file.extension)
                 raw, reason = parsed.sections, parsed.notice
                 image_labels = parsed.image_labels
+                pending_ocr = self._format_pending_pages(parsed.pending_ocr_pages)
             sections = [(section, split_section(section)) for section in raw]
             sections = [(section, chunks) for section, chunks in sections if chunks]
             current = self._file_info(file, path)
@@ -802,6 +863,7 @@ class Library:
             status, reason = ("cataloged" if metadata else "failed"), str(error)
             sections = []
             image_labels = None
+            pending_ocr = ""
         except (OSError, FileAccessError) as error:
             self.store.unavailable(file.id, "failed", _reason(error))
             return True
@@ -815,10 +877,26 @@ class Library:
                 status, reason = "empty", "未提取到可索引的文本。"
         if version is None:
             self.store.finish_first_index(
-                file.id, sha, signature, parser_version, status, reason, name_terms, sections
+                file.id,
+                sha,
+                signature,
+                parser_version,
+                status,
+                reason,
+                name_terms,
+                sections,
+                ocr_pending_pages=pending_ocr,
             )
         else:
-            self.store.finish_index(file.id, version, status, reason, name_terms, sections)
+            self.store.finish_index(
+                file.id,
+                version,
+                status,
+                reason,
+                name_terms,
+                sections,
+                ocr_pending_pages=pending_ocr,
+            )
         if image_labels is not None and sha is not None:
             self.store.save_image_labels(
                 file.id, 1 if version is None else version, sha, IMAGE_LABEL_VERSION, image_labels

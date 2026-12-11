@@ -73,7 +73,15 @@ def test_remote_is_opt_in_and_sends_only_scoped_evidence(
             assert response_format == {"type": "json_object"}
             assert set(context) == {"question", "evidence"}
             assert len(context["evidence"]) == 1
-            assert set(context["evidence"][0]) == {"chunk_id", "version", "quote"}
+            assert set(context["evidence"][0]) == {
+                "chunk_id",
+                "version",
+                "file",
+                "location",
+                "quote",
+            }
+            assert context["evidence"][0]["file"] == first.name
+            assert "第 1 行" in context["evidence"][0]["location"]
             assert "other material" not in str(context) and str(tmp_path) not in str(context)
             assert not questions.ask("nonmatching_unique_term", "keyword", scope, remote).citations
             if reply_style == "fallback":
@@ -143,3 +151,58 @@ def test_insufficient_remote_evidence_keeps_local_excerpts(
     assert "当前证据不足以回答" in result.notice
     assert len(result.citations) == 1
     assert result.citations[0].quote == "Existing evidence contains only a course title."
+
+
+def test_qa_normalizes_multi_citations_and_prunes_unused_references(
+    library: Library, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one = tmp_path / "one.txt"
+    two = tmp_path / "two.txt"
+    three = tmp_path / "three.txt"
+    one.write_text("SharedTopic: alpha fact from first file.", encoding="utf-8")
+    two.write_text("SharedTopic: unused middle fact.", encoding="utf-8")
+    three.write_text("SharedTopic: gamma fact from third file.", encoding="utf-8")
+    library.import_files([one, two, three])
+
+    evidence_names: list[str] = []
+
+    def answer_with_multi_and_subset(settings, question, evidence):
+        assert len(evidence) == 3
+        evidence_names.extend(item.passage.file.name for item in evidence)
+        return {
+            "answer": "结论综合了第一份与第三份资料 [3, 1]。",
+            "citations": [
+                {"chunk_id": item.passage.chunk_id, "version": item.passage.file.version}
+                for item in evidence
+            ],
+        }
+
+    monkeypatch.setattr("seekfolio.qa._request_answer", answer_with_multi_and_subset)
+    remote = RemoteSettings("https://provider.invalid/v1/chat/completions", "mock", "example-key")
+    result = Questions(Search(library)).ask("SharedTopic", "keyword", remote=remote)
+    assert result.text == "结论综合了第一份与第三份资料 [1][2]。"
+    assert len(result.citations) == 2
+    assert result.citations[0].passage.file.name == evidence_names[2]
+    assert result.citations[1].passage.file.name == evidence_names[0]
+
+
+def test_qa_reports_clear_http_error_reason_on_fallback(
+    library: Library, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from urllib.error import HTTPError
+
+    note = tmp_path / "auth-note.txt"
+    note.write_text("AuthErrorTopic verified text.", encoding="utf-8")
+    library.import_files([note])
+
+    def raise_401(*_):
+        raise HTTPError(
+            "https://provider.invalid/v1/chat/completions", 401, "Unauthorized", {}, None
+        )
+
+    monkeypatch.setattr("seekfolio.qa._request_answer", raise_401)
+    remote = RemoteSettings("https://provider.invalid/v1/chat/completions", "mock", "example-key")
+    result = Questions(Search(library)).ask("AuthErrorTopic", "keyword", remote=remote)
+    assert not result.text
+    assert "401" in result.notice and "API Key" in result.notice
+    assert len(result.citations) == 1

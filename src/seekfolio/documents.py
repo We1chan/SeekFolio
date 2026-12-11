@@ -58,6 +58,8 @@ MAX_PARSER_MEMORY_BYTES = 2 * 1024 * 1024 * 1024
 _REQUEST = struct.Struct("!II")
 _LENGTH = struct.Struct("!I")
 _LABEL_REQUEST = "--label"
+_OCR_PAGES_REQUEST = "--ocr"
+_LOW_TEXT_OCR_CHARS = 30
 _IMAGE_MODEL_ENV = "SEEKFOLIO_PARSER_IMAGE_MODEL"
 _BATCH_EXTENSIONS = frozenset(
     (*OCR_EXTENSIONS, *WORD_EXTENSIONS, *SLIDE_EXTENSIONS, *SHEET_EXTENSIONS)
@@ -82,6 +84,7 @@ class ParsedDocument:
     sections: list[Section]
     notice: str = ""
     image_labels: tuple[str, ...] | None = None
+    pending_ocr_pages: tuple[int, ...] = ()
 
 
 def file_extension(path: Path) -> str:
@@ -108,14 +111,18 @@ def _parser_environment(temp_dir: Path, image_model: Path | None = None) -> dict
 
 
 def _parse_timeout(extension: str) -> int:
-    return OCR_PARSE_TIMEOUT if extension in OCR_EXTENSIONS else PARSE_TIMEOUT
+    return (
+        OCR_PARSE_TIMEOUT
+        if extension in OCR_EXTENSIONS or extension == _OCR_PAGES_REQUEST
+        else PARSE_TIMEOUT
+    )
 
 
 def parse_document(data: bytes, extension: str, *, temp_dir: Path) -> ParsedDocument:
     if len(data) > MAX_FILE_BYTES:
         raise DocumentError("文件超过 32 MiB。")
     if extension in (".md", ".txt"):
-        return ParsedDocument(_collect(_text_sections(data)))
+        return ParsedDocument(_collect(_text_sections(data, markdown=extension == ".md")))
     if extension not in TEXT_EXTENSIONS:
         raise DocumentError("不支持此文件格式。")
 
@@ -140,10 +147,12 @@ def _decode_result(payload: bytes) -> ParsedDocument:
     if "error" in result:
         raise DocumentError(result["error"])
     labels = result.get("image_labels")
+    pending = result.get("pending_ocr_pages") or ()
     return ParsedDocument(
         [Section(**item) for item in result["sections"]],
         result.get("notice", ""),
         None if labels is None else tuple(labels),
+        tuple(int(page) for page in pending),
     )
 
 
@@ -172,8 +181,14 @@ class DocumentParser:
     def label_image(self, data: bytes) -> ParsedDocument:
         return self._parse_batch(data, _LABEL_REQUEST)
 
+    def ocr_pdf_pages(self, data: bytes, pages: tuple[int, ...]) -> ParsedDocument:
+        header = json.dumps(list(pages), separators=(",", ":")).encode("ascii")
+        payload = _LENGTH.pack(len(header)) + header + data
+        return self._parse_batch(payload, _OCR_PAGES_REQUEST)
+
     def _parse_batch(self, data: bytes, extension: str) -> ParsedDocument:
-        if len(data) > MAX_FILE_BYTES:
+        max_bytes = MAX_FILE_BYTES + 65_536 if extension == _OCR_PAGES_REQUEST else MAX_FILE_BYTES
+        if len(data) > max_bytes:
             raise DocumentError("文件超过 32 MiB。")
         if self._process is None or self._remaining == 0 or self._process.poll() is not None:
             self._stop()
@@ -229,7 +244,7 @@ class DocumentParser:
         self._io.shutdown()
 
 
-def _text_sections(data: bytes) -> Iterator[Section]:
+def _text_sections(data: bytes, *, markdown: bool = False) -> Iterator[Section]:
     try:
         if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
             content = data.decode("utf-16")
@@ -247,9 +262,51 @@ def _text_sections(data: bytes) -> Iterator[Section]:
     if len(content) > MAX_TEXT_CHARS:
         raise DocumentError("提取的文本超过 200 万字符。")
     lines = content.splitlines(keepends=True)
-    for start in range(0, len(lines), 48):
-        end = min(start + 48, len(lines))
-        yield Section(line_location(start + 1, end), "".join(lines[start:end]), start + 1)
+    if not markdown:
+        for start in range(0, len(lines), 48):
+            end = min(start + 48, len(lines))
+            yield Section(line_location(start + 1, end), "".join(lines[start:end]), start + 1)
+        return
+    heading = ""
+    in_fence = False
+    buffer: list[str] = []
+    first_line = 1
+    for number, line in enumerate(lines, 1):
+        stripped = line.lstrip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+        elif not in_fence and stripped.startswith("#"):
+            hashes = len(stripped) - len(stripped.lstrip("#"))
+            title = stripped[hashes:].strip().rstrip("#").strip()
+            if 1 <= hashes <= 6 and title:
+                if buffer:
+                    yield Section(
+                        line_location(first_line, number - 1),
+                        "".join(buffer),
+                        first_line,
+                        heading=heading,
+                    )
+                    buffer.clear()
+                heading = title[:100]
+                first_line = number
+        if not buffer:
+            first_line = number
+        buffer.append(line)
+        if len(buffer) >= 48:
+            yield Section(
+                line_location(first_line, number),
+                "".join(buffer),
+                first_line,
+                heading=heading,
+            )
+            buffer.clear()
+    if buffer:
+        yield Section(
+            line_location(first_line, len(lines)),
+            "".join(buffer),
+            first_line,
+            heading=heading,
+        )
 
 
 def line_location(first: int, last: int) -> str:
@@ -276,7 +333,45 @@ def _collect(sections: Iterator[Section]) -> list[Section]:
     return result
 
 
-def _pdf_sections(data: bytes, scan_pages: list[int]) -> Iterator[Section]:
+def _page_has_images(page) -> bool:
+    try:
+        resources = page.get("/Resources")
+        if resources is None:
+            return False
+        if hasattr(resources, "get_object"):
+            resources = resources.get_object()
+        xobjects = resources.get("/XObject") if hasattr(resources, "get") else None
+        if xobjects is None:
+            return False
+        if hasattr(xobjects, "get_object"):
+            xobjects = xobjects.get_object()
+        for value in xobjects.values():
+            obj = value.get_object() if hasattr(value, "get_object") else value
+            if hasattr(obj, "get") and obj.get("/Subtype") == "/Image":
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _merge_native_and_ocr(native: str, ocr_text: str) -> str:
+    native_clean = native.strip()
+    if not native_clean:
+        return ocr_text
+    native_compact = "".join(native_clean.split()).casefold()
+    extra_lines = [
+        line
+        for line in ocr_text.splitlines()
+        if line.strip() and "".join(line.split()).casefold() not in native_compact
+    ]
+    if not extra_lines:
+        return native_clean
+    return f"{native_clean}\n" + "\n".join(extra_lines)
+
+
+def _pdf_sections(
+    data: bytes, scan_pages: list[int], low_text_pages: dict[int, str]
+) -> Iterator[Section]:
     from pypdf import PdfReader, apply_configuration
 
     with apply_configuration(
@@ -302,28 +397,55 @@ def _pdf_sections(data: bytes, scan_pages: list[int]) -> Iterator[Section]:
                 raise DocumentError("PDF 解压后的内容超过解析上限。")
             text = page.extract_text()
             if text.strip():
-                yield Section(f"第 {number} 页", text)
+                alnum = sum(1 for ch in text if ch.isalnum())
+                if alnum < _LOW_TEXT_OCR_CHARS and _page_has_images(page):
+                    low_text_pages[number] = text
+                    scan_pages.append(number)
+                else:
+                    yield Section(f"第 {number} 页", text)
             elif page_bytes:
                 scan_pages.append(number)
 
 
-def _pdf_document(data: bytes) -> ParsedDocument:
+def _pdf_document(data: bytes, *, only_ocr_pages: tuple[int, ...] | None = None) -> ParsedDocument:
     deadline = monotonic() + PDF_OCR_SECONDS
+    if only_ocr_pages is not None:
+        from seekfolio.ocr import pdf_text
+
+        valid_pages = [page for page in only_ocr_pages if 1 <= page <= MAX_PAGES]
+        if not valid_pages:
+            return ParsedDocument([])
+        texts, notice, remaining = pdf_text(data, valid_pages, deadline)
+        sections = _collect(
+            Section(f"第 {number} 页{OCR_LOCATION_SUFFIX}", text)
+            for number, text in sorted(texts.items())
+        )
+        return ParsedDocument(sections, notice, pending_ocr_pages=remaining)
+
     scan_pages: list[int] = []
-    sections = _collect(_pdf_sections(data, scan_pages))
+    low_text_pages: dict[int, str] = {}
+    sections = _collect(_pdf_sections(data, scan_pages, low_text_pages))
     if not scan_pages:
         return ParsedDocument(sections)
 
     from seekfolio.ocr import pdf_text
 
-    texts, notice = pdf_text(data, scan_pages, deadline)
-    if texts:
-        sections.extend(
-            Section(f"第 {number} 页{OCR_LOCATION_SUFFIX}", text) for number, text in texts.items()
-        )
+    texts, notice, remaining = pdf_text(data, scan_pages, deadline)
+    ocr_sections: list[Section] = []
+    for number, native in low_text_pages.items():
+        if number in texts:
+            merged = _merge_native_and_ocr(native, texts[number])
+            ocr_sections.append(Section(f"第 {number} 页{OCR_LOCATION_SUFFIX}", merged))
+        else:
+            ocr_sections.append(Section(f"第 {number} 页", native))
+    for number, text in texts.items():
+        if number not in low_text_pages:
+            ocr_sections.append(Section(f"第 {number} 页{OCR_LOCATION_SUFFIX}", text))
+    if ocr_sections:
+        sections.extend(ocr_sections)
         sections.sort(key=lambda section: int(section.location.split()[1]))
         sections = _collect(iter(sections))
-    return ParsedDocument(sections, notice)
+    return ParsedDocument(sections, notice, pending_ocr_pages=remaining)
 
 
 def _image_document(data: bytes, *, labels_only: bool = False) -> ParsedDocument:
@@ -492,8 +614,12 @@ def _slides(archive: ZipFile, part: str, root: Element) -> Iterator[Section]:
         content = _xml(archive, _part_path(base, by_id[slide.attrib[rel_id]]))
         shape_tree = content.find("{*}cSld/{*}spTree")
         if shape_tree is not None:
-            paragraphs = (_paragraph_text(p) for p in shape_tree.iterfind(".//{*}p"))
-            yield Section(f"第 {number} 张幻灯片", "\n".join(paragraphs))
+            paragraphs = [_paragraph_text(p) for p in shape_tree.iterfind(".//{*}p")]
+            title = next(
+                (line.strip()[:100] for line in paragraphs if 0 < len(line.strip()) <= 120),
+                "",
+            )
+            yield Section(f"第 {number} 张幻灯片", "\n".join(paragraphs), heading=title)
 
 
 def _office_sections(data: bytes, extension: str) -> Iterator[Section]:
@@ -625,6 +751,19 @@ def _legacy_office_sections(data: bytes, extension: str) -> Iterator[tuple[int, 
 
 def _parse_result(data: bytes, extension: str) -> dict:
     try:
+        if extension == _OCR_PAGES_REQUEST:
+            if len(data) < _LENGTH.size:
+                raise ValueError("Invalid OCR pages payload")
+            (header_size,) = _LENGTH.unpack(data[: _LENGTH.size])
+            if not 2 <= header_size <= 65_536 or len(data) < _LENGTH.size + header_size:
+                raise ValueError("Invalid OCR pages header")
+            pages = tuple(
+                int(p) for p in json.loads(data[_LENGTH.size : _LENGTH.size + header_size])
+            )
+            pdf_bytes = data[_LENGTH.size + header_size :]
+            if len(pdf_bytes) > MAX_FILE_BYTES:
+                raise DocumentError("文件超过 32 MiB。")
+            return asdict(_pdf_document(pdf_bytes, only_ocr_pages=pages))
         if len(data) > MAX_FILE_BYTES:
             raise DocumentError("文件超过 32 MiB。")
         if extension == ".pdf":
@@ -661,10 +800,14 @@ def _serve_batch(source: BinaryIO, sink: BinaryIO) -> None:
         if not header:
             return
         extension_size, data_size = _REQUEST.unpack(header)
-        if not 1 <= extension_size <= 8 or data_size > MAX_FILE_BYTES:
+        max_payload = MAX_FILE_BYTES + 65_536
+        if not 1 <= extension_size <= 8 or data_size > max_payload:
             raise ValueError("Invalid parser request")
         extension = _read_exact(source, extension_size).decode("ascii")
-        if extension not in _BATCH_EXTENSIONS and extension != _LABEL_REQUEST:
+        if extension not in _BATCH_EXTENSIONS and extension not in {
+            _LABEL_REQUEST,
+            _OCR_PAGES_REQUEST,
+        }:
             raise ValueError("Invalid parser extension")
         data = _read_exact(source, data_size)
         result = bytearray()

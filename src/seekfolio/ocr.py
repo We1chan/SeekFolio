@@ -1,5 +1,6 @@
 """Recognize document images with the models shipped in the RapidOCR wheel."""
 
+import os
 from contextlib import closing
 from functools import cache
 from io import BytesIO
@@ -16,6 +17,8 @@ _RENDER_SIDE = 2_000
 _DETECTOR_STRIDE = 32
 _DETECTOR_MAX_SIDE = 1_984
 _DETECTOR_PREFERRED_SHORT_SIDE = 736
+_MIN_LINE_CONFIDENCE = 0.50
+_MIN_SHORT_LATIN_CONFIDENCE = 0.72
 
 
 class OcrError(ValueError):
@@ -28,11 +31,12 @@ def _engine():
         import rapidocr
 
         models = Path(rapidocr.__file__).parent / "models"
+        threads = min(4, max(2, (os.cpu_count() or 2) // 2))
         params = {
             "Global.log_level": "error",
             "Det.limit_type": "max",
             "Det.limit_side_len": _DETECTOR_MAX_SIDE,
-            "EngineConfig.onnxruntime.intra_op_num_threads": 2,
+            "EngineConfig.onnxruntime.intra_op_num_threads": threads,
             "EngineConfig.onnxruntime.inter_op_num_threads": 1,
         }
         # Explicit bundled paths keep the worker off RapidOCR's model-download path.
@@ -72,6 +76,92 @@ def _prepare_ocr_image(image: Image.Image) -> Image.Image:
     return image
 
 
+def _has_cjk(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in text)
+
+
+def _keep_ocr_line(text: str, score: float | None) -> bool:
+    cleaned = text.strip()
+    if not cleaned or not any(ch.isalnum() for ch in cleaned):
+        return False
+    if score is None:
+        return True
+    if score < _MIN_LINE_CONFIDENCE:
+        return False
+    compact = "".join(ch for ch in cleaned if not ch.isspace())
+    if len(compact) <= 2 and not _has_cjk(compact) and score < _MIN_SHORT_LATIN_CONFIDENCE:
+        return False
+    return True
+
+
+def _clean_ocr_output(txts, scores=None, boxes=None) -> str:
+    if not txts:
+        return ""
+    raw_texts = tuple(txts)
+    score_list = (
+        tuple(float(s) for s in scores)
+        if scores is not None and len(scores) == len(raw_texts)
+        else (None,) * len(raw_texts)
+    )
+    has_boxes = boxes is not None and len(boxes) == len(raw_texts)
+    entries: list[tuple[float, float, float, float, str]] = []
+    plain: list[str] = []
+    for index, (raw, score) in enumerate(zip(raw_texts, score_list, strict=True)):
+        text = raw.strip() if isinstance(raw, str) else ""
+        if not _keep_ocr_line(text, score):
+            continue
+        plain.append(text)
+        if has_boxes:
+            try:
+                pts = boxes[index]
+                xs = [float(point[0]) for point in pts]
+                ys = [float(point[1]) for point in pts]
+                x_min, x_max = min(xs), max(xs)
+                y_min, y_max = min(ys), max(ys)
+                height = max(1.0, y_max - y_min)
+                y_center = (y_min + y_max) / 2.0
+                entries.append((y_center, x_min, x_max, height, text))
+            except (TypeError, ValueError, IndexError):
+                has_boxes = False
+    if not plain:
+        return ""
+    if not has_boxes or len(entries) != len(plain):
+        return "\n".join(plain)
+
+    entries.sort(key=lambda item: (item[0], item[1]))
+    rows: list[list[tuple[float, float, float, float, str]]] = []
+    for item in entries:
+        y_center, _, _, height, _ = item
+        if rows:
+            last_row = rows[-1]
+            avg_y = sum(member[0] for member in last_row) / len(last_row)
+            min_h = min(height, *(member[3] for member in last_row))
+            if abs(y_center - avg_y) <= 0.55 * min_h:
+                last_row.append(item)
+                continue
+        rows.append([item])
+
+    lines: list[str] = []
+    for row in rows:
+        row.sort(key=lambda item: item[1])
+        parts = [row[0][4]]
+        prev_x_max, prev_h, prev_text = row[0][2], row[0][3], row[0][4]
+        for _, x_min, x_max, height, text in row[1:]:
+            gap = x_min - prev_x_max
+            if gap > max(prev_h, height) * 1.4:
+                sep = "\t"
+            elif (
+                _has_cjk(prev_text[-1:]) and _has_cjk(text[:1]) and gap < min(prev_h, height) * 0.4
+            ):
+                sep = ""
+            else:
+                sep = " "
+            parts.append(sep + text)
+            prev_x_max, prev_h, prev_text = x_max, height, text
+        lines.append("".join(parts))
+    return "\n".join(lines)
+
+
 def recognize_image(image: Image.Image) -> str:
     try:
         result = _engine()(_prepare_ocr_image(image))
@@ -79,7 +169,11 @@ def recognize_image(image: Image.Image) -> str:
         raise
     except Exception as error:
         raise OcrError("本地 OCR 识别失败。") from error
-    return "\n".join(line.strip() for line in (result.txts or ()) if line.strip())
+    return _clean_ocr_output(
+        getattr(result, "txts", None),
+        getattr(result, "scores", None),
+        getattr(result, "boxes", None),
+    )
 
 
 def decode_image(data: bytes) -> Image.Image:
@@ -100,7 +194,9 @@ def decode_image(data: bytes) -> Image.Image:
     return background
 
 
-def pdf_text(data: bytes, pages: list[int], deadline: float) -> tuple[dict[int, str], str]:
+def pdf_text(
+    data: bytes, pages: list[int], deadline: float
+) -> tuple[dict[int, str], str, tuple[int, ...]]:
     from pypdfium2 import PdfDocument, PdfiumError
 
     recognized = {}
@@ -116,11 +212,13 @@ def pdf_text(data: bytes, pages: list[int], deadline: float) -> tuple[dict[int, 
                     with closing(document[number - 1]) as page:
                         width, height = page.get_size()
                         if not (isfinite(width) and isfinite(height) and min(width, height) > 0):
+                            completed += 1
                             continue
                         scale = min(3.0, _RENDER_SIDE / max(width, height))
                         with closing(page.render(scale=scale)) as bitmap:
                             text = recognize_image(bitmap.to_pil())
                 except PdfiumError:
+                    completed += 1
                     continue
                 if text:
                     recognized[number] = text
@@ -130,6 +228,7 @@ def pdf_text(data: bytes, pages: list[int], deadline: float) -> tuple[dict[int, 
     except OcrError as error:
         reason = str(error)
 
-    if completed < len(pages):
-        reason = f"有 {len(pages) - completed} 页未完成 OCR。{reason}"
-    return recognized, reason
+    remaining = tuple(pages[completed:]) if completed < len(pages) else ()
+    if remaining:
+        reason = f"有 {len(remaining)} 页未完成 OCR。{reason}"
+    return recognized, reason, remaining

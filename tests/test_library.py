@@ -609,3 +609,107 @@ def test_preview_snapshot_reads_pdf_once(
     assert verified.chunk_id == passage.chunk_id
     assert pdf_data is not None and pdf_data.startswith(b"%PDF")
     assert reads == 1
+
+
+def test_ocr_filters_low_confidence_noise_and_merges_same_line_boxes() -> None:
+    from seekfolio.ocr import _clean_ocr_output
+
+    txts = ("右栏正文", "左栏标题", "|||", "x", "噪声乱码", "第二行说明")
+    scores = (0.95, 0.96, 0.99, 0.60, 0.35, 0.91)
+    boxes = (
+        [[220, 12], [380, 12], [380, 38], [220, 38]],
+        [[20, 10], [160, 10], [160, 36], [20, 36]],
+        [[400, 10], [420, 10], [420, 30], [400, 30]],
+        [[430, 10], [445, 10], [445, 30], [430, 30]],
+        [[20, 45], [120, 45], [120, 70], [20, 70]],
+        [[20, 90], [200, 90], [200, 120], [20, 120]],
+    )
+    cleaned = _clean_ocr_output(txts, scores, boxes)
+    assert cleaned == "左栏标题\t右栏正文\n第二行说明"
+
+
+def test_pdf_ocr_handles_watermarked_scan_and_resumes_pending_pages(
+    library: Library, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scanned_page: Image.Image
+) -> None:
+    from pypdf import PdfReader
+
+    native = tmp_path / "native.pdf"
+    write_pdf(native, ["Native searchable page one content with plenty of real text"])
+    watermark = tmp_path / "watermark.pdf"
+    write_pdf(watermark, ["Page 2"])
+    raster = BytesIO()
+    scanned_page.save(raster, format="PDF")
+
+    combo = tmp_path / "resumable.pdf"
+    with PdfWriter() as writer:
+        writer.append(native)
+        merged_page = writer.add_page(PdfReader(BytesIO(raster.getvalue())).pages[0])
+        merged_page.merge_page(PdfReader(watermark).pages[0])
+        writer.append(BytesIO(raster.getvalue()))
+        writer.write(combo)
+
+    monkeypatch.setattr("seekfolio.documents.PDF_OCR_SECONDS", 0)
+    partial = _pdf_document(combo.read_bytes())
+    assert partial.pending_ocr_pages == (2, 3)
+    assert "有 2 页未完成 OCR" in partial.notice
+    assert [section.location for section in partial.sections] == ["第 1 页", "第 2 页"]
+
+    monkeypatch.setattr("seekfolio.documents.PDF_OCR_SECONDS", 55)
+    real_parse = DocumentParser.parse
+    first_call = True
+
+    def simulated_timeout_once(self: DocumentParser, data: bytes, extension: str) -> ParsedDocument:
+        nonlocal first_call
+        if first_call and extension == ".pdf":
+            first_call = False
+            return partial
+        return real_parse(self, data, extension)
+
+    monkeypatch.setattr(DocumentParser, "parse", simulated_timeout_once)
+    library.import_files([combo])
+    record = library.store.files()[0]
+    assert record.status == "ready"
+    assert record.ocr_pending_pages == "2,3"
+    assert "未完成 OCR" in record.reason
+    first_passage = library.store.first_passage(record.id)
+    assert first_passage is not None
+
+    library.retry(record.id)
+    resumed = library.store.file(record.id)
+    assert resumed is not None
+    assert resumed.version == record.version
+    assert resumed.ocr_pending_pages == ""
+    assert resumed.reason == ""
+    assert library.store.passage(first_passage.chunk_id, resumed.version) is not None
+    hits = Search(library).find("SATURN TRANSIT", "keyword").hits
+    assert len(hits) == 1 and hits[0].file.id == record.id
+    with closing(sqlite3.connect(library.paths.database)) as connection:
+        locations = [
+            row[0]
+            for row in connection.execute(
+                "SELECT location FROM sections WHERE file_id = ? ORDER BY id", (record.id,)
+            )
+        ]
+    assert "第 2 页 · OCR" in locations and "第 3 页 · OCR" in locations
+
+
+def test_embedding_inputs_include_headings_and_read_legacy_v1_vectors(
+    library: Library, tmp_path: Path
+) -> None:
+    from seekfolio.embeddings import DIMENSIONS, FINGERPRINT, LEGACY_FINGERPRINT, READ_FINGERPRINTS
+
+    note = tmp_path / "课程笔记.md"
+    note.write_text("# 第一章 进程调度\n\n" + "正文说明。" * 80, encoding="utf-8")
+    library.import_files([note])
+    scope = SearchScope(content_only=True)
+    inputs = library.store.embedding_inputs(FINGERPRINT, scope, limit=10)
+    assert inputs and "课程笔记.md" in inputs[0][1]
+    assert inputs[0][1].count("第一章 进程调度") == 1
+
+    chunk_id = inputs[0][0]
+    dummy = b"\x00\x00\x80\x3f" * DIMENSIONS
+    library.store.set_embeddings(LEGACY_FINGERPRINT, [(dummy, chunk_id)])
+    rows = list(library.store.embeddings(READ_FINGERPRINTS, scope))
+    assert len(rows) == 1 and rows[0][1] == chunk_id
+    # Legacy v1 vector is still queued for background upgrade to v2.
+    assert any(cid == chunk_id for cid, _ in library.store.embedding_inputs(FINGERPRINT, scope))

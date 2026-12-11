@@ -1,10 +1,11 @@
 """Qt widgets for browsing, searching and checking index status."""
 
+import html
 import re
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QUrl
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -31,11 +32,11 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMenu,
-    QPlainTextEdit,
     QPushButton,
     QSplitter,
     QStyle,
     QStyledItemDelegate,
+    QTextBrowser,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -88,6 +89,81 @@ def file_origin(file: FileRecord) -> str:
         return "受管副本"
     root = Path(file.source_path)
     return f"关联 · {root.name or root.anchor}"
+
+
+_INLINE_CODE = re.compile(r"`([^`\n]+)`")
+_INLINE_BOLD = re.compile(r"\*\*([^\*\n]+)\*\*")
+_ANSWER_CITE = re.compile(r"\[([0-9]+)\]")
+
+
+def _format_answer_inline(raw: str, citation_count: int) -> str:
+    escaped = html.escape(raw)
+    escaped = _INLINE_CODE.sub(
+        r'<code style="background:#eef2eb;padding:1px 4px;border-radius:3px;">\1</code>',
+        escaped,
+    )
+    escaped = _INLINE_BOLD.sub(r"<b>\1</b>", escaped)
+
+    def link(match: re.Match[str]) -> str:
+        number = int(match.group(1))
+        if 1 <= number <= citation_count:
+            return (
+                f'<a href="cite:{number - 1}" '
+                'style="color:#154b34;background:#dce9d5;text-decoration:none;'
+                f'font-weight:600;padding:0 3px;border-radius:3px;">[{number}]</a>'
+            )
+        return match.group(0)
+
+    return _ANSWER_CITE.sub(link, escaped)
+
+
+def _render_answer_html(text: str, citation_count: int) -> str:
+    blocks: list[str] = []
+    bullets: list[str] = []
+    paragraph: list[str] = []
+
+    def flush_paragraph() -> None:
+        if paragraph:
+            body = "<br>".join(_format_answer_inline(line, citation_count) for line in paragraph)
+            blocks.append(f'<p style="margin:0 0 6px 0;line-height:1.55;">{body}</p>')
+            paragraph.clear()
+
+    def flush_bullets() -> None:
+        if bullets:
+            items = "".join(
+                f'<li style="margin:2px 0;line-height:1.5;">'
+                f"{_format_answer_inline(item, citation_count)}</li>"
+                for item in bullets
+            )
+            blocks.append(f'<ul style="margin:0 0 6px 0;padding-left:18px;">{items}</ul>')
+            bullets.clear()
+
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            flush_paragraph()
+            flush_bullets()
+            continue
+        if stripped.startswith("#"):
+            hashes = len(stripped) - len(stripped.lstrip("#"))
+            heading = stripped[hashes:].strip()
+            if 1 <= hashes <= 6 and heading:
+                flush_paragraph()
+                flush_bullets()
+                blocks.append(
+                    '<p style="margin:4px 0 4px 0;font-weight:600;color:#143a2a;">'
+                    f"{_format_answer_inline(heading, citation_count)}</p>"
+                )
+                continue
+        if len(stripped) > 2 and stripped[:2] in {"- ", "* ", "• "}:
+            flush_paragraph()
+            bullets.append(stripped[2:].strip())
+            continue
+        flush_bullets()
+        paragraph.append(stripped)
+    flush_paragraph()
+    flush_bullets()
+    return "".join(blocks)
 
 
 def _list(name: str, accessible_name: str) -> QListWidget:
@@ -443,6 +519,9 @@ class SearchPage(QWidget):
         self.scope_button = button("全部文件", "SearchScope")
         self.scope_button.setAccessibleName("选择检索和问答范围")
         self.file_ids: tuple[int, ...] | None = None
+        self._scope_hint = ""
+        self._saved_search: SearchResult | None = None
+        self._saved_query = ""
         filters = QHBoxLayout()
         filters.setSpacing(8)
         mode_menu = button("检索模式", "SearchModeMenu")
@@ -495,8 +574,25 @@ class SearchPage(QWidget):
         advanced_row.addStretch()
         options.toggled.connect(advanced.setVisible)
         advanced.hide()
+        self.extension.currentIndexChanged.connect(self.update_scope_banner)
+        self.source.currentIndexChanged.connect(self.update_scope_banner)
+
+        self.scope_banner = QFrame()
+        self.scope_banner.setObjectName("ScopeBanner")
+        banner_row = QHBoxLayout(self.scope_banner)
+        banner_row.setContentsMargins(10, 4, 8, 4)
+        banner_row.setSpacing(8)
+        self.scope_label = label("", "ScopeLabel")
+        self.clear_scope_button = button("清除范围", "ClearScope")
+        self.clear_scope_button.setAccessibleName("清除检索与问答范围筛选")
+        self.clear_scope_button.clicked.connect(self.clear_scope)
+        banner_row.addWidget(self.scope_label, 1)
+        banner_row.addWidget(self.clear_scope_button)
+        self.scope_banner.hide()
+
         header_layout.addLayout(filters)
         header_layout.addWidget(advanced)
+        header_layout.addWidget(self.scope_banner)
         layout.addWidget(header)
 
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -518,6 +614,11 @@ class SearchPage(QWidget):
         summary_row.setContentsMargins(12, 6, 4, 6)
         summary.setMinimumHeight(44)
         summary_row.addWidget(self.note, 1)
+        self.back_to_search = button("返回检索结果", "BackToSearch")
+        self.back_to_search.setAccessibleName("返回上次检索结果")
+        self.back_to_search.clicked.connect(self.restore_saved_search)
+        self.back_to_search.hide()
+        summary_row.addWidget(self.back_to_search)
         self.sort = ChevronComboBox()
         self.sort.setFixedWidth(120)
         self.sort.setObjectName("ResultSort")
@@ -528,11 +629,14 @@ class SearchPage(QWidget):
         self.sort.hide()
         summary_row.addWidget(self.sort)
         layout.addWidget(summary)
-        self.answer = QPlainTextEdit()
+        self.answer = QTextBrowser()
         self.answer.setObjectName("AnswerText")
         self.answer.setAccessibleName("问答内容")
         self.answer.setReadOnly(True)
-        self.answer.setMaximumHeight(175)
+        self.answer.setOpenLinks(False)
+        self.answer.setOpenExternalLinks(False)
+        self.answer.setMaximumHeight(240)
+        self.answer.anchorClicked.connect(self._open_answer_citation)
         self.answer.hide()
         layout.addWidget(self.answer)
         self.results = _list("SearchResults", "检索结果与问答引用")
@@ -632,19 +736,76 @@ class SearchPage(QWidget):
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.file_ids = tuple(sorted(selected)) or None
-            self.scope_button.setText(
-                f"指定 {len(self.file_ids)} 份" if self.file_ids else "全部文件"
-            )
+            self.set_file_scope(tuple(sorted(selected)) or None)
+
+    def set_file_scope(self, file_ids: tuple[int, ...] | None, label_hint: str = "") -> None:
+        self.file_ids = file_ids or None
+        self._scope_hint = label_hint if self.file_ids else ""
+        self.scope_button.setText(f"指定 {len(self.file_ids)} 份" if self.file_ids else "全部文件")
+        self.update_scope_banner()
+
+    def clear_scope(self) -> None:
+        self.extension.blockSignals(True)
+        self.source.blockSignals(True)
+        self.extension.setCurrentIndex(0)
+        self.source.setCurrentIndex(0)
+        self.extension.blockSignals(False)
+        self.source.blockSignals(False)
+        self.set_file_scope(None)
+
+    def update_scope_banner(self) -> None:
+        parts = []
+        if self.file_ids:
+            if len(self.file_ids) == 1 and self._scope_hint:
+                parts.append(f"限定文件：{self._scope_hint}")
+            else:
+                parts.append(f"限定 {len(self.file_ids)} 份文件")
+        if self.extension.currentData() is not None:
+            parts.append(f"格式：{self.extension.currentText()}")
+        if self.source.currentData() is not None:
+            parts.append(f"来源：{self.source.currentText()}")
+        if parts:
+            self.scope_label.setText("当前范围 · " + " · ".join(parts))
+            self.scope_banner.show()
+        else:
+            self.scope_label.clear()
+            self.scope_banner.hide()
+
+    def _open_answer_citation(self, url: QUrl) -> None:
+        target = url.toString()
+        if not target.startswith("cite:"):
+            return
+        try:
+            index = int(target.removeprefix("cite:"))
+        except ValueError:
+            return
+        if 0 <= index < self.results.count():
+            self.results.setCurrentRow(index)
+            self.results.scrollToItem(self.results.item(index))
+
+    def restore_saved_search(self) -> None:
+        if self._saved_search is None:
+            return
+        saved, saved_query = self._saved_search, self._saved_query
+        self._saved_search = None
+        if saved_query:
+            self.query.setText(saved_query)
+        self.show_search(saved)
 
     def _sort_changed(self, index: int) -> None:
         self.sort.setFixedWidth(136 if index == 2 else 120)
         if self.last_search is not None:
             self.show_search(self.last_search)
 
-    def clear_results(self) -> None:
+    def clear_results(self, *, keep_saved_search: bool = False) -> None:
+        if keep_saved_search and self.last_search is not None:
+            self._saved_search = self.last_search
+        elif not keep_saved_search:
+            self._saved_search = None
+            self._saved_query = ""
         self.last_search = None
         self.sort.hide()
+        self.back_to_search.hide()
         # Removing the current row can select another result and start its preview.
         self.results.setCurrentRow(-1)
         self.results.clear()
@@ -654,6 +815,7 @@ class SearchPage(QWidget):
 
     def show_search(self, result: SearchResult) -> None:
         self.clear_results()
+        self._saved_query = self.query.text().strip()
         self.result_delegate.set_query(self.query.text().strip(), segment=result.mode != "filename")
         self.last_search = result
         self.sort.setVisible(bool(result.hits))
@@ -686,11 +848,12 @@ class SearchPage(QWidget):
             self.results.setCurrentRow(0)
 
     def show_answer(self, result: Answer) -> None:
-        self.clear_results()
+        self.clear_results(keep_saved_search=True)
         self.result_delegate.set_query(self.query.text().strip())
-        self.note.setText(result.notice or "选择引用可查看对应原文。")
+        self.back_to_search.setVisible(self._saved_search is not None)
+        self.note.setText(result.notice or "选择引用或点击答案中的编号可查看对应原文。")
         if result.text:
-            self.answer.setPlainText(result.text)
+            self.answer.setHtml(_render_answer_html(result.text, len(result.citations)))
             self.answer.show()
         for index, citation in enumerate(result.citations, 1):
             self._show_citation(citation, f"[{index}] ")

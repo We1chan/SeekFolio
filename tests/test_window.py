@@ -912,3 +912,129 @@ def test_organize_refresh_does_not_block_search_input(
     finally:
         release.set()
         close_window(window)
+
+
+def test_qa_clickable_citations_scope_banner_and_back_to_search(
+    app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = tmp_path / "alpha.txt"
+    second = tmp_path / "beta.txt"
+    first.write_text("SharedKernel: alpha scheduling details.", encoding="utf-8")
+    second.write_text("SharedKernel: beta memory details.", encoding="utf-8")
+    monkeypatch.setenv("SEEKFOLIO_LLM_URL", "https://provider.invalid/v1/chat/completions")
+    monkeypatch.setenv("SEEKFOLIO_LLM_MODEL", "mock")
+    monkeypatch.setenv("SEEKFOLIO_LLM_API_KEY", "example-key")
+
+    def mock_answer(settings, question, evidence):
+        return {
+            "answer": "**结论**：综合两份资料 [1, 2]",
+            "citations": [
+                {"chunk_id": item.passage.chunk_id, "version": item.passage.file.version}
+                for item in evidence[:2]
+            ],
+        }
+
+    monkeypatch.setattr("seekfolio.qa._request_answer", mock_answer)
+    paths = AppPaths.resolve(tmp_path / "app")
+    paths.prepare()
+    store = LocalStore(paths.database)
+    window = MainWindow(paths, store, store.initialize())
+    try:
+        assert window.library.import_files([first, second]).count == 2
+        window.show()
+        click_navigation(window, 3)
+        window.settings_page.remote.click()
+        click_navigation(window, 1)
+        page = window.search_page
+        page.query.setText("SharedKernel")
+        page.mode.setCurrentIndex(1)
+        QTest.mouseClick(page.find_button, Qt.MouseButton.LeftButton)
+        wait_for_task(window)
+        assert page.results.count() == 2
+
+        page.ask_action.trigger()
+        wait_for_task(window)
+        assert page.answer.isVisible()
+        assert "结论" in page.answer.toPlainText()
+        assert page.back_to_search.isVisible()
+
+        page._open_answer_citation(QUrl("cite:1"))
+        wait_for_task(window)
+        assert page.results.currentRow() == 1
+        second_file = page.results.item(1).data(Qt.ItemDataRole.UserRole).passage.file
+        assert second_file.name in window.detail_hint.text()
+
+        page.set_file_scope((second_file.id,), second_file.name)
+        assert page.scope_banner.isVisible()
+        assert second_file.name in page.scope_label.text()
+        QTest.mouseClick(page.clear_scope_button, Qt.MouseButton.LeftButton)
+        assert page.file_ids is None and page.scope_banner.isHidden()
+
+        QTest.mouseClick(page.back_to_search, Qt.MouseButton.LeftButton)
+        wait_for_task(window)
+        assert page.results.count() == 2
+        assert page.answer.isHidden()
+        assert page.back_to_search.isHidden()
+    finally:
+        close_window(window)
+
+
+def test_pdf_reader_reuses_worker_across_documents_and_supports_zoom_and_keys(
+    app: QApplication, tmp_path: Path
+) -> None:
+    from samples.materialize import write_pdf
+
+    first = tmp_path / "sched-one.pdf"
+    second = tmp_path / "sched-two.pdf"
+    write_pdf(first, ["Scheduling First Page", "Scheduling Second Page"])
+    write_pdf(second, ["Scheduling Alpha", "Scheduling Beta", "Scheduling Gamma"])
+    paths = AppPaths.resolve(tmp_path / "app")
+    paths.prepare()
+    store = LocalStore(paths.database)
+    window = MainWindow(paths, store, store.initialize())
+    try:
+        assert window.library.import_files([first, second]).count == 2
+        window.show()
+        click_navigation(window, 1)
+        page = window.search_page
+        page.query.setText("Scheduling Second")
+        page.mode.setCurrentIndex(1)
+        page.find_button.click()
+        wait_for_task(window)
+        page.query.setText("Scheduling")
+        page.find_button.click()
+        wait_for_task(window)
+        assert page.results.count() == 2
+
+        reader = window.pdf
+
+        def wait_for_page() -> None:
+            for _ in range(400):
+                QTest.qWait(25)
+                if not reader.rendering and not reader.image.isNull():
+                    break
+            assert not reader.image.isNull()
+
+        wait_for_page()
+        worker = reader.process
+        assert worker is not None
+        first_count = reader.page.count()
+
+        page.results.setCurrentRow(1)
+        wait_for_task(window)
+        wait_for_page()
+        assert reader.process is worker
+        assert reader.page.count() != first_count
+
+        QTest.keyClick(reader.view, Qt.Key.Key_PageDown)
+        wait_for_page()
+        assert reader.page.currentIndex() == 1
+        reader.zoom(1.5)
+        assert reader.scale == 1.5
+        reader.reset_zoom()
+        assert reader.scale == 1.0
+
+        click_navigation(window, 0)
+        assert reader.process is None
+    finally:
+        close_window(window)

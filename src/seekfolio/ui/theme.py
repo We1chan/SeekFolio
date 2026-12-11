@@ -276,13 +276,39 @@ QPlainTextEdit#SourcePreview {
     selection-background-color: #dce9d5;
     selection-color: #16221b;
 }
-QPlainTextEdit#AnswerText {
+QTextBrowser#AnswerText {
     font-family: "Microsoft YaHei UI", "Segoe UI";
     font-size: 13.5px;
     padding: 10px 12px;
     background: #ffffff;
+    color: #1c3026;
     border: 1px solid #d4dcd0;
     border-radius: 8px;
+}
+QFrame#ScopeBanner {
+    background: #e9f0e4;
+    border: 1px solid #c5d5be;
+    border-radius: 7px;
+}
+QLabel#ScopeLabel {
+    color: #194331;
+    font-family: "Microsoft YaHei UI", "Segoe UI";
+    font-size: 12.5px;
+    font-weight: 600;
+}
+QPushButton#ClearScope, QPushButton#BackToSearch {
+    padding: 3px 9px;
+    min-height: 24px;
+    border-radius: 6px;
+    background: #ffffff;
+    border: 1px solid #b5c6b0;
+    font-family: "Microsoft YaHei UI", "Segoe UI";
+    font-size: 12px;
+    color: #194331;
+}
+QPushButton#ClearScope:hover, QPushButton#BackToSearch:hover {
+    background: #dce8d6;
+    border-color: #6c9778;
 }
 QListWidget#SearchResults { background: #f8f7f3; border: none; padding: 4px 2px; }
 #OrganizationTabs QTabBar::tab {

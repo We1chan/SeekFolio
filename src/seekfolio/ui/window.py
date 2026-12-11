@@ -60,6 +60,7 @@ from seekfolio.organize import OrganizationSnapshot
 from seekfolio.qa import Questions, RemoteSettings
 from seekfolio.search import MAX_QUERY_CHARS, Search
 from seekfolio.storage import FileRecord, LocalStore, Passage, Source, StorageStatus
+from seekfolio.text_index import highlight_terms
 from seekfolio.ui.image_viewer import ImagePreview
 from seekfolio.ui.organization import TagDialog
 from seekfolio.ui.organize_page import OrganizePage
@@ -608,12 +609,15 @@ class MainWindow(QMainWindow):
             )
             splitter.setSizes([left_width, width - left_width])
 
-    def _reset_detail(self) -> None:
+    def _reset_detail(self, *, release_pdf: bool = True) -> None:
         self._cancel_preview()
         page = PAGES[self.pages.currentIndex()]
         self.detail_title.setText(page.detail_title)
         self.detail_hint.setText(page.detail_hint)
-        self.pdf.reset()
+        if release_pdf:
+            self.pdf.reset()
+        else:
+            self.pdf.clear_document()
         self.image_preview.reset()
         self.detail_value.hide()
         self.tags_button.hide()
@@ -1466,7 +1470,7 @@ class MainWindow(QMainWindow):
             page.query.setFocus()
             return
         self._reset_detail()
-        page.clear_results()
+        page.clear_results(keep_saved_search=ask)
         mode, scope = page.filters()
         if ask:
             remote = self.remote if self.settings_page.remote.isChecked() else None
@@ -1499,7 +1503,7 @@ class MainWindow(QMainWindow):
     def _preview_citation(self, item: QListWidgetItem) -> None:
         citation = item.data(ROLE)
         if isinstance(citation, FileRecord):
-            self._reset_detail()
+            self._reset_detail(release_pdf=False)
             if (citation.extension == ".pdf" and citation.status == "ready") or (
                 citation.extension in IMAGE_EXTENSIONS and citation.status in {"ready", "cataloged"}
             ):
@@ -1514,7 +1518,7 @@ class MainWindow(QMainWindow):
             self.detail_title.setText("文件详情")
             self._display_file(citation)
             return
-        self._reset_detail()
+        self._reset_detail(release_pdf=False)
         passage = citation.passage
         self.detail_hint.setText("正在读取预览…")
         self._start_preview(
@@ -1532,8 +1536,10 @@ class MainWindow(QMainWindow):
         question, accepted = QInputDialog.getText(self, "基于此文件提问", file.name)
         if not accepted or not question.strip():
             return
-        page.file_ids = (file.id,)
-        page.scope_button.setText("指定 1 份")
+        if page.last_search is not None:
+            page._saved_search = page.last_search
+            page._saved_query = page.query.text().strip()
+        page.set_file_scope((file.id,), file.name)
         page.query.setText(question.strip())
         self._search(True)
 
@@ -1651,7 +1657,8 @@ class MainWindow(QMainWindow):
         self.detail_placeholder.hide()
         self.detail_value.hide()
         self.tags_button.hide()
-        self.pdf.reset()
+        if payload.pdf_data is None:
+            self.pdf.clear_document()
         self.image_preview.reset()
         self.preview.setExtraSelections([])
         self.preview.clear()
@@ -1714,11 +1721,15 @@ class MainWindow(QMainWindow):
 
         if payload.pdf_data is not None:
             parts = passage.location.removesuffix(OCR_LOCATION_SUFFIX).split()
-            term = "" if is_ocr else self.search_page.query.text().strip()[:MAX_QUERY_CHARS]
+            terms = (
+                ()
+                if is_ocr
+                else highlight_terms(self.search_page.query.text().strip()[:MAX_QUERY_CHARS])
+            )
             if (
                 len(parts) == 3
                 and parts[1].isdigit()
-                and self.pdf.open_page(payload.pdf_data, int(parts[1]), term)
+                and self.pdf.open_page(payload.pdf_data, int(parts[1]), terms)
             ):
                 self.detail_title.hide()
                 self.detail_hint.hide()
