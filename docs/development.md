@@ -42,6 +42,8 @@ uv sync --locked --group packaging
 
 安装包使用 GUI 入口和独立的控制台子进程，共享冻结运行库；OCR 权重、模型归属、第三方许可和 Qt 许可说明随包提供。开发验收可使用 `-IncludeTester` 生成额外的测试探针，安装器仍会排除该可执行文件；发布构建不应使用此选项。安装器与第三方组件的来源见 [第三方说明](../installer/THIRD_PARTY.md)，Inno Setup 的许可证与商业使用说明以[官方页面](https://jrsoftware.org/inno-setup/purchase)为准。
 
+打包回归可在独立输出目录使用 `-IncludeTester` 构建，然后运行输出中 `Bundle:` 所示目录下的 `SeekFolioTester.exe <空的测试目录>`。探针会在该目录创建合成资料，检查导入、检索、原文预览，以及受管文件的整理和撤销；不可指向已有资料库。正式发布仍需不带 `-IncludeTester` 重新构建，并验证实际安装包。
+
 本地 BGE 权重可用于完整的检索测试。用 `SEEKFOLIO_TEST_MODEL` 指定已安装的 ONNX 文件再运行 pytest。权重的安装和评测命令见 [检索评测](evaluation.md)。
 
 在 PowerShell 中设置 `$env:SEEKFOLIO_EMBED_DEVICE = 'cpu'` 可强制在 CPU 上运行语义检索，用于对照测试。

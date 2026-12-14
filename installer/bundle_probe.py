@@ -38,6 +38,25 @@ def main() -> int:
     ):
         raise RuntimeError("The packaged application did not pass import and search checks")
     preview = library.preview(semantic.hits[0].passages[0].chunk_id, semantic.hits[0].file.version)
+    original = keyword.hits[0].file
+    organizer = library.organizer
+    plan = organizer.preview([original.id])
+    moved = organizer.run(plan.id, plan.digest, lambda: False)
+    if len(moved.items) != 1 or moved.items[0].state != "moved":
+        raise RuntimeError("The packaged application did not move the managed test file")
+    after_move = store.file(original.id)
+    if after_move is None or after_move.relative_path != moved.items[0].destination:
+        raise RuntimeError("The packaged application did not preserve the moved file identity")
+    undone = organizer.run(plan.id, plan.digest, lambda: False, undo=True)
+    restored = store.file(original.id)
+    if (
+        len(undone.items) != 1
+        or undone.items[0].state != "undone"
+        or restored is None
+        or restored.relative_path != original.relative_path
+        or library.path_for(restored).read_bytes() != source.read_bytes()
+    ):
+        raise RuntimeError("The packaged application did not restore the managed test file")
     print(
         json.dumps(
             {
@@ -47,6 +66,7 @@ def main() -> int:
                 "semantic_file": semantic.hits[0].file.name,
                 "preview": preview.text,
                 "model": str(search.semantic.path),
+                "organization": "moved and undone",
             },
             ensure_ascii=True,
         )

@@ -51,7 +51,15 @@ for dist in distributions():
             destination = Path("licenses") / f"{name}-{dist.version}" / Path(*parts[1:-1])
             datas.append((str(source), str(destination)))
 
-hidden = ["rapidocr.main", "win32api", "win32file", "win32job", "pythoncom", "pywintypes"]
+hidden = [
+    "rapidocr.main",
+    "win32api",
+    "win32file",
+    "win32job",
+    "win32timezone",
+    "pythoncom",
+    "pywintypes",
+]
 excluded = ["pytest", "IPython", "matplotlib", "torch", "tensorflow", "paddle", "openvino"]
 if os.environ.get("SEEKFOLIO_BUILD_TESTER") == "1":
     hidden.append("bundle_probe")
