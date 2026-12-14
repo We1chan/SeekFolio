@@ -199,6 +199,7 @@ def test_model_cache_detects_same_size_rewrite_with_restored_modified_time(
 
 
 def test_model_change_during_hash_never_selects_the_changed_file(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("seekfolio.config._change_time", lambda _: 1)
     bge, image, labels = b"valid BGE", b"valid image", b"valid labels"
     _test_digests(monkeypatch, bge, image, labels)
     bundled = tmp_path / "app" / "_internal" / "seekfolio" / "resources" / "models"
@@ -217,7 +218,9 @@ def test_model_change_during_hash_never_selects_the_changed_file(tmp_path: Path,
         result = original(stream, *args)
         if Path(stream.name) == paths.local_model and not changed:
             changed = True
+            timestamp = paths.local_model.stat()
             paths.local_model.write_bytes(b"x" * len(bge))
+            os.utime(paths.local_model, ns=(timestamp.st_atime_ns, timestamp.st_mtime_ns))
         return result
 
     monkeypatch.setattr(hashlib, "file_digest", change_after_read)

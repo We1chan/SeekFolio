@@ -58,6 +58,11 @@ def _model_digest(path: Path, signature: tuple[int, ...], digest: str) -> bool:
             actual = (before.st_size, before.st_mtime_ns, before.st_ino)
             if actual != (signature[0], signature[1], signature[3]):
                 return False
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                return False
+            # Recheck the bytes after hashing: on filesystems with coarse clock
+            # resolution, a same-size rewrite can leave every timestamp unchanged.
+            stream.seek(0)
             valid = hashlib.file_digest(stream, "sha256").hexdigest() == digest
             after = os.fstat(stream.fileno())
             current = path.stat()
