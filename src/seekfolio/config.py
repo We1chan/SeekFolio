@@ -7,7 +7,6 @@ import sys
 import tempfile
 from contextlib import closing
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 from typing import Self
 
@@ -52,7 +51,6 @@ def _has_database(root: Path) -> bool:
     return any(_present(root / name) for name in ("filemind.sqlite3", "seekfolio.sqlite3"))
 
 
-@lru_cache(maxsize=32)
 def _model_digest(path: Path, signature: tuple[int, ...], digest: str) -> bool:
     try:
         with path.open("rb") as stream:
@@ -121,9 +119,8 @@ def _valid_model_file(path: Path, size: int, digest: str) -> bool:
             stat.st_ino,
             change_time or 0,
         )
-        if change_time is None:
-            # Without a reliable change marker, verify each time rather than cache.
-            return _model_digest.__wrapped__(path, signature, digest)
+        # Filesystems can assign the same change time to consecutive writes, so
+        # even a complete metadata match cannot validate cached file contents.
         return _model_digest(path, signature, digest)
     except OSError:
         return False
@@ -202,14 +199,14 @@ class AppPaths:
         present = _present(local) or _present(bundled)
         return local, f"{label}未通过校验或不可用" if present else "", False
 
-    def _bge_selection(self) -> tuple[Path, str, bool | None]:
+    def model_selection(self) -> tuple[Path, str, bool | None]:
         from seekfolio.embeddings import MODEL_BYTES, MODEL_SHA256
 
         return self._model_selection(
             self.local_model, ((".onnx", MODEL_BYTES, MODEL_SHA256),), "语义模型"
         )
 
-    def _image_selection(self) -> tuple[Path, str, bool | None]:
+    def image_model_selection(self) -> tuple[Path, str, bool | None]:
         from seekfolio.image_labels import (
             _CONFIG_BYTES,
             _CONFIG_SHA256,
@@ -225,27 +222,27 @@ class AppPaths:
 
     @property
     def model(self) -> Path:
-        return self._bge_selection()[0]
+        return self.model_selection()[0]
 
     @property
     def model_notice(self) -> str:
-        return self._bge_selection()[1]
+        return self.model_selection()[1]
 
     @property
     def model_valid(self) -> bool | None:
-        return self._bge_selection()[2]
+        return self.model_selection()[2]
 
     @property
     def image_model(self) -> Path:
-        return self._image_selection()[0]
+        return self.image_model_selection()[0]
 
     @property
     def image_model_notice(self) -> str:
-        return self._image_selection()[1]
+        return self.image_model_selection()[1]
 
     @property
     def image_model_valid(self) -> bool | None:
-        return self._image_selection()[2]
+        return self.image_model_selection()[2]
 
     @property
     def temporary(self) -> Path:

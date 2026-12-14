@@ -94,9 +94,10 @@ class Search:
         self.library = library
         self.store = library.store
         paths = library.paths
-        self.semantic = SemanticIndex(paths.model, self.store, source_notice=paths.model_notice)
-        if paths.model_valid is False and paths.model_notice:
-            self.semantic.error = paths.model_notice
+        model, notice, valid = paths.model_selection()
+        self.semantic = SemanticIndex(model, self.store, source_notice=notice)
+        if valid is False and notice:
+            self.semantic.error = notice
 
     def _count_copies(self, hits: list[SearchHit], scope: SearchScope) -> tuple[SearchHit, ...]:
         hashes = {sha256 for hit in hits if (sha256 := _content_hash(hit.file))}

@@ -60,9 +60,10 @@ class ContinuousIndex:
     def __init__(self, library: Library, semantic: SemanticIndex | None = None) -> None:
         self.library = library
         self.store = library.store
-        self.semantic = semantic or SemanticIndex(
-            library.paths.model, self.store, source_notice=library.paths.model_notice
-        )
+        if semantic is None:
+            model, notice, _ = library.paths.model_selection()
+            semantic = SemanticIndex(model, self.store, source_notice=notice)
+        self.semantic = semantic
         self._closing = Event()
         self._paused = Event()
         if self.store.get_preference("pause_monitoring") == "1":

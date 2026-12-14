@@ -257,12 +257,12 @@ class Library:
         )
 
     def _document_parser(self) -> DocumentParser:
-        image_model = self.paths.image_model
+        image_model, _, model_valid = self.paths.image_model_selection()
         return DocumentParser(
             self.paths.temporary,
             image_model=(
                 image_model
-                if self.paths.image_model_valid is not False and image_model_installed(image_model)
+                if model_valid is not False and image_model_installed(image_model)
                 else None
             ),
         )

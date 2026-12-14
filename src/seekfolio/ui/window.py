@@ -278,13 +278,11 @@ class MainWindow(QMainWindow):
         self.search_page = SearchPage()
         self.organize_page = OrganizePage()
         self.settings_page = SettingsPage(storage_status, paths.root, self.remote)
+        image_model, image_notice, image_valid = paths.image_model_selection()
         self.settings_page.image_model_status.setText(
-            (
-                "已启用 · MobileNetV3-Small · CPU"
-                + (f" · {paths.image_model_notice}" if paths.image_model_notice else "")
-            )
-            if paths.image_model_valid is not False and image_model_installed(paths.image_model)
-            else "未启用 · " + (paths.image_model_notice or "缺少本地图片分类模型")
+            ("已启用 · MobileNetV3-Small · CPU" + (f" · {image_notice}" if image_notice else ""))
+            if image_valid is not False and image_model_installed(image_model)
+            else "未启用 · " + (image_notice or "缺少本地图片分类模型")
         )
         self.settings_page.startup.setVisible(startup_allowed)
         self.settings_page.startup.setChecked(startup_allowed and starts_with_windows())

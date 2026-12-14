@@ -9,6 +9,7 @@ import sys
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import TextIO
 
 from PySide6.QtCore import QEvent, QEventLoop, QLockFile, QTimer
 from PySide6.QtGui import QFont
@@ -29,6 +30,16 @@ from seekfolio.model_files import ModelError
 from seekfolio.storage import LocalStore, StorageStatus, UnsupportedSchemaError
 from seekfolio.ui.window import MainWindow
 from seekfolio.windows import common_locations, replace_legacy_startup, set_startup
+
+
+def _print_console(value: object, *, stream: TextIO | None = None) -> None:
+    stream = stream if stream is not None else sys.stdout
+    try:
+        print(value, file=stream)
+    except UnicodeEncodeError:
+        encoding = stream.encoding or "ascii"
+        escaped = str(value).encode(encoding, errors="backslashreplace").decode(encoding)
+        print(escaped, file=stream)
 
 
 def _activate_existing(name: str) -> bool:
@@ -105,7 +116,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return report_startup_error(None, str(error))
         except (OSError, ModelError) as error:
             return report_startup_error(None, f"无法安装{name}。{error}")
-        print(f"{name}已就绪：{model}")
+        _print_console(f"{name}已就绪：{model}")
         return 0
 
     app = None
@@ -199,7 +210,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return startup_error("未找到可关联的文档、下载或 D 盘。")
             for folder in folders:
                 library.register_directory(folder)
-                print(folder)
+                _print_console(folder)
             legacy_lock.unlock()
             lock.unlock()
             return 0
@@ -253,7 +264,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def report_startup_error(app: QApplication | None, message: str) -> int:
     if app is None:
-        print(message, file=sys.stderr)
+        _print_console(message, stream=sys.stderr)
     else:
         QMessageBox.critical(None, "SeekFolio 无法启动", message)
     return 1

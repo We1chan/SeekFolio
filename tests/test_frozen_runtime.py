@@ -91,9 +91,7 @@ def test_partial_local_image_model_uses_complete_bundle_without_overwriting(
     assert not local.with_suffix(".json").exists()
 
 
-def test_corrupt_user_models_fall_back_without_modification_or_repeated_hashing(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_corrupt_user_models_fall_back_without_modification(tmp_path: Path, monkeypatch) -> None:
     bge, image, labels = b"valid BGE", b"valid image", b"valid labels"
     _test_digests(monkeypatch, bge, image, labels)
     bundled = tmp_path / "app" / "_internal" / "seekfolio" / "resources" / "models"
@@ -115,21 +113,9 @@ def test_corrupt_user_models_fall_back_without_modification_or_repeated_hashing(
         ("mobilenetv3-small.json", labels),
     ):
         (local / name).write_bytes(data)
-    calls = []
-    original = hashlib.file_digest
-
-    def counted(stream, *args):
-        calls.append(stream.name)
-        return original(stream, *args)
-
-    monkeypatch.setattr(hashlib, "file_digest", counted)
     assert paths.model == bundled / "bge-small-zh-v1.5.onnx"
     assert paths.image_model == bundled / "mobilenetv3-small.onnx"
     assert "内置" in paths.model_notice and "内置" in paths.image_model_notice
-    count = len(calls)
-    assert paths.model == bundled / "bge-small-zh-v1.5.onnx"
-    assert paths.image_model == bundled / "mobilenetv3-small.onnx"
-    assert len(calls) == count
     assert (local / "bge-small-zh-v1.5.onnx").read_bytes() == b"x" * len(bge)
     assert (local / "mobilenetv3-small.onnx").read_bytes() == b"x" * len(image)
     from seekfolio.search import Search
@@ -191,6 +177,8 @@ def test_no_valid_user_or_bundled_image_model_is_offline_disabled(tmp_path: Path
 def test_model_cache_detects_same_size_rewrite_with_restored_modified_time(
     tmp_path: Path, monkeypatch
 ) -> None:
+    # Some filesystems expose the same change timestamp for both writes.
+    monkeypatch.setattr("seekfolio.config._change_time", lambda _: 1)
     bge, image, labels = b"valid BGE", b"valid image", b"valid labels"
     _test_digests(monkeypatch, bge, image, labels)
     bundled = tmp_path / "app" / "_internal" / "seekfolio" / "resources" / "models"
