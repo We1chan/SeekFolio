@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 from xlsxwriter import Workbook
 
+from samples.materialize import write_sample
 from seekfolio.continuous import ContinuousIndex
 from seekfolio.embeddings import DIMENSIONS, FINGERPRINT, SemanticIndex
 from seekfolio.library import Library
@@ -153,6 +154,230 @@ def test_watcher_handles_new_changed_moved_and_deleted_text_without_refresh(
         wait_for(lambda: bool(search.find("PausedWatcherNeedle", "keyword").hits))
     finally:
         service.stop()
+
+
+def test_indexing_progress_is_shared_across_pending_sources(
+    library: Library, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Keep the per-call time budget from making the test depend on machine speed.
+    monkeypatch.setattr("seekfolio.continuous.monotonic", lambda: 0.0)
+    source_ids = []
+    for name in ("first", "second"):
+        root = tmp_path / name
+        root.mkdir()
+        for index in range(20):
+            (root / f"{index:02}.txt").write_text(f"{name} document {index}", encoding="utf-8")
+        source_ids.append(library.register_directory(root))
+
+    sources = library.store.sources()
+    for source in sources:
+        library.scan(source, lambda: False, catalog_only=True, sources=sources)
+    sources = library.store.sources()
+    service = ContinuousIndex(library)
+    service._jobs = {source.id: library.index_registered(source) for source in sources}
+    try:
+        service._update(sources, full=False)
+        indexed = [
+            sum(file.status == "ready" for file in library.store.source_files(source_id).values())
+            for source_id in source_ids
+        ]
+        assert all(count > 0 for count in indexed)
+        assert sum(indexed) == 16
+
+        while service._jobs:
+            service._update(sources, full=False)
+        assert all(source.status == "ready" for source in library.store.sources())
+    finally:
+        for job in service._jobs.values():
+            job.close()
+
+
+def test_pending_sources_share_and_release_the_batch_parser(
+    library: Library, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("seekfolio.continuous.monotonic", lambda: 0.0)
+    monkeypatch.setattr("seekfolio.continuous.EVENT_SECONDS", 0)
+    for name in ("first", "second"):
+        root = tmp_path / name
+        root.mkdir()
+        write_sample(root / "document.docx", name, [f"{name} document body"])
+        library.register_directory(root)
+
+    created = []
+    factory = library._document_parser
+
+    def track_parser():
+        parser = factory()
+        created.append(parser)
+        return parser
+
+    monkeypatch.setattr(library, "_document_parser", track_parser)
+    service = ContinuousIndex(library)
+    sources = library.store.sources()
+    for source in sources:
+        service.mark_tree(source.id)
+    try:
+        service._update(sources, full=False)
+        assert all(source.status == "ready" for source in library.store.sources())
+        assert len(created) == 1
+        assert created[0]._process is None
+        assert created[0]._io._shutdown
+    finally:
+        for job in service._jobs.values():
+            job.close()
+        for parser in created:
+            if not parser._io._shutdown:
+                parser.close()
+
+
+def test_source_rotation_is_kept_when_the_time_budget_expires(
+    library: Library, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("first", "second"):
+        root = tmp_path / name
+        root.mkdir()
+        library.register_directory(root)
+    sources = library.store.sources()
+    processed = []
+
+    def job(source_id):
+        for _ in range(4):
+            processed.append(source_id)
+            yield
+
+    service = ContinuousIndex(library)
+    service._jobs = {source.id: job(source.id) for source in sources}
+    try:
+        for _ in range(2):
+            clock = iter((0.0, 0.0, 2.0))
+            monkeypatch.setattr("seekfolio.continuous.monotonic", lambda: next(clock))
+            service._update(sources, full=False)
+        assert processed == [sources[0].id, sources[1].id]
+    finally:
+        for pending in service._jobs.values():
+            pending.close()
+
+
+def test_paused_indexing_resumes_after_a_source_is_removed(
+    library: Library, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("seekfolio.continuous.monotonic", lambda: 0.0)
+    monkeypatch.setattr("seekfolio.continuous.EVENT_SECONDS", 0)
+    for name in ("first", "second"):
+        root = tmp_path / name
+        root.mkdir()
+        for index in range(20):
+            (root / f"{index:02}.txt").write_text(f"{name} {index}", encoding="utf-8")
+        library.register_directory(root)
+
+    service = ContinuousIndex(library)
+    sources = library.store.sources()
+    for source in sources:
+        service.mark_tree(source.id)
+    try:
+        service._update(sources, full=False)
+        parser = service._parser
+        assert parser is not None
+        removed_job = service._jobs[sources[0].id]
+        before = [file.status for file in library.store.source_files(sources[1].id).values()]
+
+        service.pause(True)
+        service._update(sources, full=False)
+        assert [
+            file.status for file in library.store.source_files(sources[1].id).values()
+        ] == before
+        service.pause(False)
+        library.store.remove_source(sources[0].id)
+
+        while service._jobs:
+            service._update(library.store.sources(), full=False)
+        assert removed_job.gi_frame is None
+        assert library.store.sources()[0].status == "ready"
+        assert service._parser is None
+        assert parser._io._shutdown
+    finally:
+        for job in service._jobs.values():
+            job.close()
+        service._close_parser()
+
+
+def test_stopping_paused_indexing_closes_the_shared_parser(
+    library: Library, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("seekfolio.continuous.monotonic", lambda: 0.0)
+    monkeypatch.setattr("seekfolio.continuous.EVENT_SECONDS", 0)
+    root = tmp_path / "documents"
+    root.mkdir()
+    write_sample(root / "00.docx", "heading", ["document body"])
+    for index in range(20):
+        (root / f"{index + 1:02}.txt").write_text(str(index), encoding="utf-8")
+    source_id = library.register_directory(root)
+    service = ContinuousIndex(library)
+    service.mark_tree(source_id)
+    started = False
+    stopped = False
+    try:
+        service._update(library.store.sources(), full=False)
+        parser = service._parser
+        assert parser is not None and parser._process is not None
+        process = parser._process
+        assert service._jobs
+        service.pause(True)
+        service.start()
+        started = True
+        service.stop()
+        stopped = True
+        assert not service._jobs and service._parser is None
+        assert process.poll() is not None and parser._io._shutdown
+    finally:
+        if started and not stopped:
+            service.stop()
+        elif not started:
+            for job in service._jobs.values():
+                job.close()
+            service._close_parser()
+
+
+def test_failed_source_does_not_prevent_other_source_from_finishing(
+    library: Library, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("seekfolio.continuous.monotonic", lambda: 0.0)
+    monkeypatch.setattr("seekfolio.continuous.EVENT_SECONDS", 0)
+    for name in ("first", "second"):
+        root = tmp_path / name
+        root.mkdir()
+        write_sample(root / "document.docx", name, [f"{name} document"])
+        library.register_directory(root)
+    sources = library.store.sources()
+    original_index = library._index
+
+    def index_with_failure(file, parser, **kwargs):
+        if file.source_id == sources[0].id:
+            raise RuntimeError("simulated index failure")
+        return original_index(file, parser, **kwargs)
+
+    monkeypatch.setattr(library, "_index", index_with_failure)
+    service = ContinuousIndex(library)
+    for source in sources:
+        service.mark_tree(source.id)
+    try:
+        with pytest.raises(RuntimeError, match="simulated index failure"):
+            service._update(sources, full=False)
+        parser = service._parser
+        assert parser is not None and not parser._io._shutdown
+        assert list(service._jobs) == [sources[1].id]
+        service._update(library.store.sources(), full=False)
+        assert library.store.sources()[1].status == "ready"
+        assert service._parser is None and parser._io._shutdown
+
+        monkeypatch.setattr(library, "_index", original_index)
+        service.mark_tree(sources[0].id)
+        service._update(library.store.sources(), full=False)
+        assert all(source.status == "ready" for source in library.store.sources())
+    finally:
+        for job in service._jobs.values():
+            job.close()
+        service._close_parser()
 
 
 def test_embeddings_are_committed_during_a_directory_scan(

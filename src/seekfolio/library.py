@@ -5,17 +5,23 @@ import json
 import os
 import re
 import stat
+import sys
 import unicodedata
 from collections import defaultdict
 from collections.abc import Callable, Generator, Iterable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
 from uuid import uuid4
 
-from seekfolio.config import AppPaths, checkout_data_dir, installed_data_dir
+from seekfolio.config import (
+    AppPaths,
+    checkout_data_dir,
+    installed_data_dir,
+    legacy_installed_data_dir,
+)
 from seekfolio.documents import (
     ARCHIVE_EXTENSIONS,
     EXTENSIONS,
@@ -235,8 +241,15 @@ class Library:
     def __init__(self, paths: AppPaths, store: LocalStore) -> None:
         self.paths = paths
         self.store = store
-        self.excluded_roots = (paths.root, AppPaths.resolve().root, installed_data_dir().resolve())
+        self.excluded_roots = (
+            paths.root,
+            AppPaths.resolve().root,
+            installed_data_dir().resolve(),
+            legacy_installed_data_dir().resolve(),
+        )
         self.project_data = checkout_data_dir()
+        if getattr(sys, "frozen", False):
+            self.excluded_roots += (Path(sys.executable).parent.resolve(),)
         if os.name == "nt":
             self.excluded_roots += (Path(os.environ.get("SystemRoot", r"C:\Windows")),)
         self.excluded_directories = tuple(
@@ -247,7 +260,11 @@ class Library:
         image_model = self.paths.image_model
         return DocumentParser(
             self.paths.temporary,
-            image_model=image_model if image_model_installed(image_model) else None,
+            image_model=(
+                image_model
+                if self.paths.image_model_valid is not False and image_model_installed(image_model)
+                else None
+            ),
         )
 
     @cached_property
@@ -646,10 +663,13 @@ class Library:
                 if existing is not None:
                     self._index(existing, parser, missing_allowed=True, verify=True)
 
-    def index_registered(self, source: Source) -> Generator[None]:
+    def index_registered(
+        self, source: Source, parser: DocumentParser | None = None
+    ) -> Generator[None]:
         warning = False
         after = 0
-        with closing(self._document_parser()) as parser:
+        parser_context = closing(self._document_parser()) if parser is None else nullcontext(parser)
+        with parser_context as parser:
             while batch := self.store.source_batch(source.id, after):
                 for file in batch:
                     warning = not self._index(file, parser, missing_allowed=False) or warning
@@ -953,21 +973,75 @@ class Library:
 
     def preview(self, chunk_id: int, version: int) -> Passage:
         passage = self.store.passage(chunk_id, version)
+        error = "原文已变化或无法读取。请刷新索引并重新检索。"
         if passage is None or not self._preview_current(passage.file):
-            raise FileAccessError("原文已变化或无法读取。请刷新索引并重新检索。")
-        return passage
+            raise FileAccessError(error)
+        return self._confirmed_passage(passage, error)
 
     def preview_snapshot(self, chunk_id: int, version: int) -> tuple[Passage, bytes | None]:
         passage = self.store.passage(chunk_id, version)
+        error = "原文已变化或无法读取。请刷新索引并重新检索。"
         if passage is None:
-            raise FileAccessError("原文已变化或无法读取。请刷新索引并重新检索。")
-        return passage, self._snapshot_for_preview(passage.file)
+            raise FileAccessError(error)
+        snapshot = self._snapshot_for_preview(passage.file)
+        return self._confirmed_passage(passage, error), snapshot
 
     def preview_file(self, file_id: int) -> Passage:
         passage = self.store.first_passage(file_id)
+        error = "没有可预览的原文。请检查文件状态并刷新索引。"
         if passage is None or not self._preview_current(passage.file):
-            raise FileAccessError("没有可预览的原文。请检查文件状态并刷新索引。")
-        return passage
+            raise FileAccessError(error)
+        return self._confirmed_passage(passage, error)
+
+    def preview_source(self, chunk_id: int, version: int) -> tuple[Passage, bytes | None]:
+        return self._preview_source(
+            self.store.passage(chunk_id, version), "原文已变化或无法读取。请刷新索引并重新检索。"
+        )
+
+    def preview_file_source(self, file_id: int) -> tuple[Passage, bytes | None]:
+        return self._preview_source(
+            self.store.first_passage(file_id), "没有可预览的原文。请检查文件状态并刷新索引。"
+        )
+
+    def _preview_source(self, passage: Passage | None, error: str) -> tuple[Passage, bytes | None]:
+        if passage is None:
+            raise FileAccessError(error)
+        file = passage.file
+        if file.extension != ".pdf":
+            if not self._preview_current(file):
+                raise FileAccessError(error)
+            return self._confirmed_passage(passage, error), None
+        if file.status == "cataloged" and not self.metadata_current(file):
+            raise FileAccessError(error)
+        try:
+            snapshot = self.pdf_snapshot(file)
+        except (OSError, FileAccessError) as cause:
+            raise FileAccessError(error) from cause
+        return self._confirmed_passage(passage, error), snapshot
+
+    def _confirmed_passage(self, passage: Passage, error: str) -> Passage:
+        current = self.store.passage(passage.chunk_id, passage.file.version)
+        if current is None or (
+            current.chunk_id,
+            current.file.id,
+            current.file.version,
+            current.file.sha256,
+            current.location,
+            current.section_text,
+            current.start,
+            current.end,
+        ) != (
+            passage.chunk_id,
+            passage.file.id,
+            passage.file.version,
+            passage.file.sha256,
+            passage.location,
+            passage.section_text,
+            passage.start,
+            passage.end,
+        ):
+            raise FileAccessError(error)
+        return current
 
     def preview_file_snapshot(
         self, file_id: int
@@ -981,10 +1055,17 @@ class Library:
                 if not self.metadata_current(file):
                     raise FileAccessError("文件已变化或无法读取。请刷新索引。")
                 return passage, file, None
-            return passage, file, self.verified_snapshot(file)
+            snapshot = self.verified_snapshot(file)
+            if passage is not None:
+                passage = self._confirmed_passage(
+                    passage, "原文已变化或无法读取。请刷新索引并重新检索。"
+                )
+            return passage, file, snapshot
         if passage is None:
             raise FileAccessError("没有可预览的原文。请检查文件状态并刷新索引。")
-        return passage, passage.file, self._snapshot_for_preview(passage.file)
+        snapshot = self._snapshot_for_preview(passage.file)
+        passage = self._confirmed_passage(passage, "原文已变化或无法读取。请刷新索引并重新检索。")
+        return passage, passage.file, snapshot
 
     def _snapshot_for_preview(self, file: FileRecord) -> bytes | None:
         if file.extension == ".pdf" or file.extension in IMAGE_EXTENSIONS:

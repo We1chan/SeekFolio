@@ -21,6 +21,8 @@ from zipfile import ZipFile
 
 from defusedxml.ElementTree import fromstring
 
+from seekfolio.runtime import worker_command
+
 WORD_EXTENSIONS = (".docx", ".docm")
 SLIDE_EXTENSIONS = (".pptx", ".pptm")
 LEGACY_OFFICE_EXTENSIONS = (".doc", ".ppt")
@@ -91,10 +93,7 @@ def file_extension(path: Path) -> str:
 
 
 def _parser_command(argument: str) -> list[str]:
-    executable = Path(sys.executable)
-    if executable.stem.lower() == "pythonw":
-        executable = executable.with_name("python.exe")
-    return [str(executable), "-m", "seekfolio.documents", argument]
+    return worker_command("seekfolio.documents", argument)
 
 
 def _parser_environment(temp_dir: Path, image_model: Path | None = None) -> dict[str, str]:

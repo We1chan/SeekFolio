@@ -63,3 +63,73 @@ try {
 ```
 
 脚本以 JSON 输出每轮耗时、索引摘要、PDF 中位数与 p95。复测纯文本时，可在两版的 `processing` 命令后加 `--repeats 3 --operation markdown_watch --operation markdown_changes`。当前数据覆盖小型文档和文本型 PDF。图片密集 PDF、旧版 Office、网络盘及真实资料库上的向量补建吞吐未纳入本次对照。
+
+## 大资料库隔离测量 · 2026-12-14
+
+同一台 Windows 11（26300）机器、Intel Core i9-14900HX（32 个逻辑处理器）、Python 3.12.13 和 SQLite 3.53.1，使用源码环境与固定版本 BGE ONNX 的 CPU 推理。临时资料库建立在 D 盘，测试期间未访问日常资料库。以下是每档各一次运行的结果；查询样本量较小，延迟会随磁盘缓存与机器负载变化。
+
+两档分别创建 1,000 和 10,000 个真实的合成 TXT 文件，保存实际文件身份、SHA-256 和可预览文本。对 16 个主题段落分别用真实 BGE 生成向量，再为相同主题的其他文本块复用这些向量；SQLite、全文索引和向量通过批量 SQL 直接写入。每份文件末尾有未纳入索引的唯一编号，用于使文件哈希不同。这是重复内容较多的压力数据，不是实际用户文件分布，也不能用来推断真实语义检索质量。每种模式的主题 Hit@1 和 Hit@5 均为 12/12，只表示返回了同主题的合成文件。
+
+| 数据 | 设计规模档 | 超缓存档 |
+| --- | ---: | ---: |
+| 文件数 | 1,000 | 10,000 |
+| 文本块与向量数 | 24,000 | 400,000 |
+| 向量实际字节量 | 49,152,000（46.88 MiB） | 819,200,000（781.25 MiB） |
+| SQLite 数据库大小 | 112,783,360（107.56 MiB） | 1,877,524,480（1,790.55 MiB） |
+| 创建合成文件 | 0.73 秒 | 39.75 秒 |
+| 直接写入合成 SQLite/FTS/向量 | 2.75 秒 | 132.19 秒 |
+| 真实 BGE 加载 / 16 个主题向量生成 | 0.394 / 0.047 秒 | 0.390 / 0.044 秒 |
+
+直接写库耗时不是应用完整索引耗时。另取每档各 100 份合成 TXT，使用应用的实际导入、解析和全文索引流程，不生成向量：设计档共 2,500 个文本块，耗时 32.49 秒；超缓存档共 4,100 个文本块，耗时 35.48 秒。两档的实际导入都只测了 100 份样本，不能直接当成全部文件的索引耗时。
+
+### 服务端检索
+
+每个模式新建检索对象后测一次首次查询，再在该对象中运行 12 条后续查询。服务端限定正文范围且不补建向量；首次只表示进程内模型或向量缓存首次加载，未清空 Windows 文件系统缓存。p50 和 p95 按 inclusive 分位数计算。
+
+| 规模 | 模式 | 首次 | 后续 p50 | 后续 p95 |
+| --- | --- | ---: | ---: | ---: |
+| 1,000 文件 | 关键词 | 1.512 秒 | 1.553 秒 | 1.613 秒 |
+| 1,000 文件 | 语义 | 3.267 秒 | 1.630 秒 | 1.689 秒 |
+| 1,000 文件 | 混合 | 3.384 秒 | 1.789 秒 | 1.879 秒 |
+| 10,000 文件 | 关键词 | 4.352 秒 | 4.442 秒 | 4.480 秒 |
+| 10,000 文件 | 语义 | 33.740 秒 | 33.023 秒 | 34.588 秒 |
+| 10,000 文件 | 混合 | 33.035 秒 | 34.105 秒 | 35.614 秒 |
+
+超缓存档的向量矩阵超过当前 640 MiB 的进程内缓存上限；两档的文件数和文本块数也不同，因此不能仅凭这次对照将耗时差全部归因于缓存。超缓存档混合检索的 12 次后续查询范围为 33.18–35.86 秒，值得在真实资料库和受控基准中进一步排查。
+
+### 桌面与后台索引
+
+使用 Windows Qt 平台的真实窗口和事件循环，但设置 `WA_DontShowOnScreen` 并隐藏托盘；Win32 检查确认窗口未显示到用户桌面。计时从程序设置完整检索词并点击按钮开始，到结果列表更新结束，不包含人工输入和屏幕最终绘制。每组测一次首次查询和 10 次后续混合查询。桌面使用默认全库范围；后台场景在同一基础库中额外关联 500 份合成 TXT 并启动正常的后台索引。
+
+| 规模 | 场景 | 首次 | 后续 p50 | 后续 p95 | 后续查询期间实际发生目录修订 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1,000 文件 | 空闲 | 3.482 秒 | 1.991 秒 | 2.034 秒 | 0/10 |
+| 1,000 文件 | 后台索引 | 4.484 秒 | 2.270 秒 | 2.359 秒 | 7/10 |
+| 10,000 文件 | 空闲 | 35.191 秒 | 35.388 秒 | 36.961 秒 | 0/10 |
+| 10,000 文件 | 后台索引 | 43.327 秒 | 36.797 秒 | 42.848 秒 | 2/10 |
+
+后台场景的首次查询期间，设计档记录 4 次目录修订，超缓存档也记录 4 次；修订次数不是文件数。尤其超缓存档仅 2/10 次后续查询与实际目录修订重叠，其分位数混合了重叠和未重叠样本，不能解释为纯并发 p95。应用进程生命周期内的峰值工作集分别约为 746.2 MiB 和 1,332.3 MiB；阶段工作集按 50 ms 采样，可能漏掉更短的峰值。
+
+这些数据来自源码 Python 进程和合成库，未测已安装 EXE、真实用户资料库、图片密集文档或大批量真实模型向量生成。两份包含每条查询耗时和后台修订数的 JSON 报告保存在本机 Git 忽略目录：`data/evaluation/large-design-20261214-c7c244b4b37e4402b816d8a0e5057211.json` 和 `data/evaluation/large-over-cache-20261214-5b33d47778414b0f90a132e29e5d5634.json`。测量后两个合成临时库均已清理。
+
+### 复现大资料库测量
+
+在 Windows 的仓库根目录执行，须为临时目录准备足够磁盘空间；大档脚本启动前要求至少约 3.36 GiB 可用空间。输出文件必须不存在，脚本只删除自己创建并核对过路径的临时目录。若已有校验过的本地 BGE 权重，可直接替换 `$seekfolioModel`，无需重复下载。
+
+```powershell
+. .\scripts\dev-env.ps1
+uv sync --locked
+uv run --locked python -m seekfolio --install-model --data-dir .\data\benchmark-model
+$seekfolioModel = (Resolve-Path .\data\benchmark-model\models\bge-small-zh-v1.5.onnx).Path
+$seekfolioReportDir = Join-Path (Get-Location) 'data\evaluation'
+New-Item -ItemType Directory -Force -Path $seekfolioReportDir | Out-Null
+$seekfolioRunId = [guid]::NewGuid().ToString('N')
+foreach ($seekfolioScenario in @('design', 'large')) {
+    $seekfolioReport = Join-Path $seekfolioReportDir "large-$seekfolioScenario-$seekfolioRunId.json"
+    uv run --locked python -m samples.benchmark_large --scenario $seekfolioScenario `
+        --model $seekfolioModel --scratch-root $env:TEMP --output $seekfolioReport `
+        --device cpu --samples 12 --ui-samples 10 --background-files 500 `
+        --import-sample 100 --qt-platform windows
+    if ($LASTEXITCODE -ne 0) { throw "Benchmark failed: $seekfolioScenario" }
+}
+```

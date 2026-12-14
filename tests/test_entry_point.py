@@ -9,6 +9,7 @@ from pathlib import Path
 from time import monotonic, sleep
 
 import pytest
+from PySide6.QtCore import QLockFile
 
 from seekfolio import __version__, windows
 from seekfolio.config import LEGACY_DATABASE, AppPaths, LegacyDatabaseInUse
@@ -174,6 +175,9 @@ raise SystemExit(entry.main(args))
                 sleep(0.025)
             assert (tmp_path / "opening").exists()
 
+            old_lock = QLockFile(str(tmp_path / "library" / "filemind.lock"))
+            assert not old_lock.tryLock(0)
+
             second = subprocess.run(
                 [*command, "secondary"], capture_output=True, timeout=12, env=env
             )
@@ -185,6 +189,7 @@ raise SystemExit(entry.main(args))
             assert primary.returncode == 0, errors.decode("utf-8", errors="replace")
             assert (tmp_path / "revealed").read_text(encoding="ascii") == "True"
             assert not (tmp_path / "library" / "seekfolio.lock").exists()
+            assert not (tmp_path / "library" / "filemind.lock").exists()
         finally:
             if primary.poll() is None:
                 primary.kill()

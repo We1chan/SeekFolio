@@ -1,0 +1,334 @@
+{
+  "description": "独立编写的合成留出集，文档、问题和标注均为虚构；用于补充回归，不代表真实用户分布，也不能证明大资料库性能。",
+  "documents": [
+    [
+      "choir_rehearsal.docx",
+      "合唱团排练安排",
+      [
+        "本学期合唱团每周二晚七点在音乐楼三层排练室集合。",
+        "若排练临时取消，组织者应在中午前通知钢琴伴奏和所有声部负责人。"
+      ]
+    ],
+    [
+      "equipment_booking.pptx",
+      "器材借用登记",
+      [
+        "投影仪和无线话筒由服务台登记借用，借用人需填写工号和预计归还时间。",
+        "归还设备时先检查充电线与接收器，再由值班人员标记完成。"
+      ]
+    ],
+    [
+      "shared_kitchen.txt",
+      "公共厨房值日",
+      [
+        "公共厨房周三由三号宿舍擦拭台面，周日由四号宿舍清理冰箱。",
+        "发现食物包装破损时，先联系物主处理，不要直接丢弃。"
+      ]
+    ],
+    [
+      "conference_budget.md",
+      "论坛费用报销",
+      [
+        "邀请讲者的市内交通费须保留电子票据，并在活动结束后十个工作日内提交。",
+        "材料由财务志愿者汇总，住宿费用需附预先批准的申请单。"
+      ]
+    ],
+    [
+      "metro_transfer.pdf",
+      "Transit information",
+      [
+        "The amber line connects to the silver line at Museum Station. The transfer corridor closes at 11 PM.",
+        "Passengers with bicycles should use the elevator near exit C."
+      ]
+    ],
+    [
+      "ceramics_workshop.docx",
+      "陶艺体验课",
+      [
+        "学员先用湿布盖住未完成的泥坯，以免边缘过快变干。",
+        "上釉前请老师确认坯体已经完全干燥，再放入指定托盘。"
+      ]
+    ],
+    [
+      "observation_log.md",
+      "观测站值班记录",
+      [
+        "观测前先核对相机电量和镜头盖，并将三脚架的三个锁扣逐一锁紧。",
+        "结束后把拍摄时间和云量记入当晚的值班表。"
+      ]
+    ],
+    [
+      "turtle_rescue.pdf",
+      "Coastal rescue notes",
+      [
+        "A tagged sea turtle should be reported to the coastal rescue hotline. Record the tag number and location.",
+        "Keep bystanders at a distance while the rescue team is on its way."
+      ]
+    ],
+    [
+      "stage_props.pptx",
+      "舞台道具清单",
+      [
+        "演出开始前将木箱和纸伞放在左侧候场区，备用灯笼放在右侧。",
+        "最后一幕结束后，先清点纸伞，再将木箱送回器材间。"
+      ]
+    ],
+    [
+      "air_sensor.txt",
+      "室内传感器记录",
+      [
+        "二氧化碳数值超过设定阈值后，管理员先打开靠走廊的两扇窗通风。",
+        "传感器每五分钟记录一次数值，换电池后应核对时间。"
+      ]
+    ],
+    [
+      "hiking_packing.md",
+      "徒步行前准备",
+      [
+        "领队要求每人自带饮用水、雨衣和头灯，急救包由队尾队员携带。",
+        "遇到雷雨时撤回游客中心，不继续前往山脊。"
+      ]
+    ],
+    [
+      "scholarship_forms.docx",
+      "助学金材料收集",
+      [
+        "申请人需要提交一页情况说明和辅导员签字表，收取截止时间为周五下午四点。",
+        "材料由负责老师统一封存，学生社团只统计提交人数。"
+      ]
+    ],
+    [
+      "language_switch.md",
+      "程序语言选择器",
+      [
+        "教学工具的下拉菜单提供 C++、Python 和 Rust 三个选项。",
+        "切换语言时保留编辑器里的文字，但清空上一次的运行结果。"
+      ]
+    ],
+    [
+      "notation_trace.txt",
+      "文法日志显示",
+      [
+        "调试窗口将 FIRST/FOLLOW 字样显示在文法规则旁边，点击标签可展开计算记录。",
+        "导出日志前先将窗口中的个人用户名替换为匿名编号。"
+      ]
+    ],
+    [
+      "maintenance_index.pdf",
+      "Maintenance timetable",
+      [
+        "The B+ index rebuild is scheduled for Thursday night in the test environment.",
+        "The operations team will record completion time in the maintenance log."
+      ]
+    ],
+    [
+      "export_table.txt",
+      "实验导出文件",
+      [
+        "测量结果默认保存为 .csv 文件，文件名由日期和实验编号组成。",
+        "导出成功后检查表头，再将副本交给实验记录员。"
+      ]
+    ],
+    [
+      "synthetic_notice.png",
+      "Synthetic scanned notice",
+      [
+        "ORBITAL SAPPHIRE 4196"
+      ]
+    ],
+    [
+      "archive_copy_a.txt",
+      "Museum box records",
+      [
+        "The exhibit crate is labeled VIOLET CRATE 287 and remains in room seven."
+      ]
+    ],
+    [
+      "archive_copy_b.txt",
+      "Museum box records",
+      [
+        "The exhibit crate is labeled VIOLET CRATE 287 and remains in room seven."
+      ]
+    ],
+    [
+      "long_maintenance.txt",
+      "Engine service notes",
+      [
+        "Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. Routine review verified that indicator A is stable and the cabinet door is closed. The blue release latch is named PERIWINKLE 782. Its handle is stored in the east cabinet."
+      ]
+    ]
+  ],
+  "queries": [
+    [
+      "合唱团什么时候在音乐楼排练",
+      [
+        "choir_rehearsal.docx"
+      ]
+    ],
+    [
+      "设备归还时要检查话筒接收器",
+      [
+        "equipment_booking.pptx"
+      ]
+    ],
+    [
+      "周日谁负责清理公共冰箱",
+      [
+        "shared_kitchen.txt"
+      ]
+    ],
+    [
+      "论坛讲者的市内交通票据如何提交",
+      [
+        "conference_budget.md"
+      ]
+    ],
+    [
+      "where can passengers change from amber to silver line",
+      [
+        "metro_transfer.pdf"
+      ]
+    ],
+    [
+      "陶艺泥坯尚未完成如何防止干燥",
+      [
+        "ceramics_workshop.docx"
+      ]
+    ],
+    [
+      "观测相机的三脚架锁扣",
+      [
+        "observation_log.md"
+      ]
+    ],
+    [
+      "tagged sea turtle rescue hotline",
+      [
+        "turtle_rescue.pdf"
+      ]
+    ],
+    [
+      "演出前纸伞放在哪个候场区",
+      [
+        "stage_props.pptx"
+      ]
+    ],
+    [
+      "二氧化碳报警以后先开哪两扇窗",
+      [
+        "air_sensor.txt"
+      ]
+    ],
+    [
+      "山脊徒步时遇到雷雨如何处理",
+      [
+        "hiking_packing.md"
+      ]
+    ],
+    [
+      "助学金申请资料什么时候截止",
+      [
+        "scholarship_forms.docx"
+      ]
+    ],
+    [
+      "C++ 下拉菜单",
+      [
+        "language_switch.md"
+      ]
+    ],
+    [
+      "FIRST/FOLLOW 调试窗口",
+      [
+        "notation_trace.txt"
+      ]
+    ],
+    [
+      "B+ index rebuild timetable",
+      [
+        "maintenance_index.pdf"
+      ]
+    ],
+    [
+      ".csv 导出表头",
+      [
+        "export_table.txt"
+      ]
+    ],
+    [
+      "唱歌活动突然停办应该提前联系哪些人",
+      [
+        "choir_rehearsal.docx"
+      ]
+    ],
+    [
+      "谁负责随队携带处理受伤的药品",
+      [
+        "hiking_packing.md"
+      ]
+    ],
+    [
+      "切换编程语言后原来写的内容会丢失吗",
+      [
+        "language_switch.md"
+      ]
+    ],
+    [
+      "发现有人留下破损食品如何处置",
+      [
+        "shared_kitchen.txt"
+      ]
+    ],
+    [
+      "什么时候提交老师签字的补助申请",
+      [
+        "scholarship_forms.docx"
+      ]
+    ],
+    [
+      "结束后把天气和拍摄时间写在哪里",
+      [
+        "observation_log.md"
+      ]
+    ],
+    [
+      "校园乐队鼓手的工资标准",
+      []
+    ],
+    [
+      "公共厨房冰箱的制造商和保修期",
+      []
+    ],
+    [
+      "quantum computer battery lifetime",
+      []
+    ],
+    [
+      "火星火箭的发射价格",
+      []
+    ],
+    [
+      "陶艺体验课的收费金额",
+      []
+    ],
+    [
+      "ORBITAL SAPPHIRE 4196",
+      [
+        "synthetic_notice.png"
+      ]
+    ],
+    [
+      "VIOLET CRATE 287",
+      [
+        "archive_copy_a.txt",
+        "archive_copy_b.txt"
+      ]
+    ],
+    [
+      "PERIWINKLE 782 release latch",
+      [
+        "long_maintenance.txt"
+      ]
+    ]
+  ]
+}

@@ -5,16 +5,18 @@ from __future__ import annotations
 import heapq
 import logging
 import os
+from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import lru_cache
 from itertools import islice
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING
 
 from seekfolio.model_files import ModelError, install_model_file, verified_bytes
-from seekfolio.storage import LocalStore, SearchScope
+from seekfolio.storage import FileRecord, LocalStore, SearchScope
 from seekfolio.text_index import MAX_MODEL_TOKENS, bge_tokenizer
 
 if TYPE_CHECKING:
@@ -133,12 +135,13 @@ class BgeModel:
 
 
 class SemanticIndex:
-    def __init__(self, path: Path, store: LocalStore) -> None:
+    def __init__(self, path: Path, store: LocalStore, *, source_notice: str = "") -> None:
         self.path = path
         self.store = store
         self.model: BgeModel | None = None
         self.signature: tuple[int, int, int] | None = None
         self.error = ""
+        self.source_notice = source_notice
         self._load_lock = Lock()
         self._vector_lock = Lock()
         self._vector_key: tuple[int, SearchScope] | None = None
@@ -152,9 +155,11 @@ class SemanticIndex:
         if self.error:
             return f"{_DISABLED} · {self.error}"
         if self.model is None:
-            return "已找到本地 BGE 权重 · 检索时加载"
+            status = "已找到本地 BGE 权重 · 检索时加载"
+            return f"{status} · {self.source_notice}" if self.source_notice else status
         backend = "GPU (DirectML)" if self.uses_gpu else "CPU"
-        return f"已启用 · BGE Small · {backend}"
+        status = f"已启用 · BGE Small · {backend}"
+        return f"{status} · {self.source_notice}" if self.source_notice else status
 
     @property
     def uses_gpu(self) -> bool:
@@ -195,11 +200,26 @@ class SemanticIndex:
         cancelled: Callable[[], bool],
         *,
         populate: bool = True,
+        passages_per_file: int = 1,
+        current: Callable[[FileRecord], bool] | None = None,
+        scores: dict[int, float] | None = None,
+        content_keys: dict[int, str | int] | None = None,
+        use_cache: bool = True,
+        min_cosine: float = MIN_COSINE,
     ) -> list[tuple[int, int]]:
         return [
             (file_id, chunk_id)
             for file_id, chunk_id, _ in self.rank_scored(
-                query, scope, cancelled, populate=populate, min_cosine=MIN_COSINE
+                query,
+                scope,
+                cancelled,
+                populate=populate,
+                passages_per_file=passages_per_file,
+                current=current,
+                scores=scores,
+                content_keys=content_keys,
+                use_cache=use_cache,
+                min_cosine=min_cosine,
             )
         ]
 
@@ -210,6 +230,11 @@ class SemanticIndex:
         cancelled: Callable[[], bool],
         *,
         populate: bool = True,
+        passages_per_file: int = 1,
+        current: Callable[[FileRecord], bool] | None = None,
+        scores: dict[int, float] | None = None,
+        content_keys: dict[int, str | int] | None = None,
+        use_cache: bool = True,
         min_cosine: float = MIN_COSINE,
     ) -> list[tuple[int, int, float]]:
         model = self._load()
@@ -222,26 +247,97 @@ class SemanticIndex:
             return []
         target = self._embed(model, [_QUERY_PREFIX + query])[0]
 
-        def scores() -> Iterator[tuple[float, int, int]]:
-            with closing(self._vector_blocks(scope, cancelled)) as blocks:
-                for block in blocks:
-                    similarities = np.einsum("ij,j->i", block.matrix, target)
-                    selected = np.flatnonzero(similarities >= min_cosine)
-                    yield from zip(
-                        map(float, -similarities[selected]),
-                        (block.chunks[i] for i in selected),
-                        (block.files[i] for i in selected),
-                        strict=True,
-                    )
+        # Keep the best current file per content hash, not the best raw chunks.
+        # A large document or many identical copies must not exhaust the shortlist.
+        best: dict[str | int, tuple[float, int, int]] = {}
+        heap: list[tuple[float, int, str | int]] = []
+        records: OrderedDict[int, FileRecord] = OrderedDict()
 
-        with closing(scores()) as rows:
-            best = heapq.nsmallest(RANK_LIMIT, rows)
+        @lru_cache(maxsize=4096)
+        def is_current(file: FileRecord) -> bool:
+            return current is None or current(file)
+
+        read_blocks = self._vector_blocks if use_cache else self._read_vector_blocks
+        with closing(read_blocks(scope, cancelled)) as blocks:
+            for block in blocks:
+                similarities = np.einsum("ij,j->i", block.matrix, target)
+                selected = np.flatnonzero(similarities >= min_cosine)
+                if current is not None:
+                    missing = {block.files[i] for i in selected if block.files[i] not in records}
+                    records.update(self.store.files_by_id(missing))
+                for i in selected:
+                    file_id, chunk_id = block.files[i], block.chunks[i]
+                    file = records.get(file_id) if current is not None else None
+                    if current is not None and file is None:
+                        continue
+                    key = file.sha256 if file and file.size and file.sha256 else file_id
+                    order = (float(similarities[i]), -chunk_id)
+                    previous = best.get(key)
+                    if previous is not None and order <= previous[:2]:
+                        continue
+                    while heap and best.get(heap[0][2], ())[:2] != heap[0][:2]:
+                        heapq.heappop(heap)
+                    if previous is None and len(best) >= RANK_LIMIT and order <= heap[0][:2]:
+                        continue
+                    if file is not None and not is_current(file):
+                        continue
+                    if previous is None and len(best) >= RANK_LIMIT:
+                        del best[heapq.heappop(heap)[2]]
+                    best[key] = (*order, file_id)
+                    heapq.heappush(heap, (*order, key))
+                    if len(heap) > max(2 * RANK_LIMIT, 16):
+                        heap = [(score, chunk, key) for key, (score, chunk, _) in best.items()]
+                        heapq.heapify(heap)
+                while len(records) > 4096:
+                    records.popitem(last=False)
+
+        rows = [(score, -chunk, file_id) for score, chunk, file_id in best.values()]
+        if passages_per_file > 1 and rows and not cancelled():
+            selected_files = {file_id for _, _, file_id in rows}
+            passages: dict[int, list[tuple[float, int]]] = {
+                file_id: [] for file_id in selected_files
+            }
+            second_scope = (
+                replace(scope, file_ids=tuple(selected_files))
+                if not use_cache and scope.content_hash is not None
+                else scope
+            )
+            with closing(read_blocks(second_scope, cancelled)) as blocks:
+                for block in blocks:
+                    indices = [
+                        i for i, file_id in enumerate(block.files) if file_id in selected_files
+                    ]
+                    if not indices:
+                        continue
+                    similarities = np.einsum("ij,j->i", block.matrix[indices], target)
+                    for i, score in zip(indices, similarities, strict=True):
+                        if score < min_cosine:
+                            continue
+                        values = passages[block.files[i]]
+                        candidate = (float(score), -block.chunks[i])
+                        if len(values) < passages_per_file:
+                            heapq.heappush(values, candidate)
+                        elif candidate > values[0]:
+                            heapq.heapreplace(values, candidate)
+            # A file can be removed from the index between the two passes.
+            # Retain its first candidate so the caller can find a live copy.
+            for score, chunk, file_id in best.values():
+                if not passages[file_id]:
+                    passages[file_id].append((score, chunk))
+            rows = [
+                (score, -chunk, file_id)
+                for file_id, values in passages.items()
+                for score, chunk in values
+            ]
         self.error = ""
-        return (
-            []
-            if cancelled()
-            else [(file_id, chunk_id, -neg_score) for neg_score, chunk_id, file_id in best]
-        )
+        if cancelled():
+            return []
+        ordered = sorted(rows, key=lambda row: (-row[0], row[1]))
+        if scores is not None:
+            scores.update((chunk_id, score) for score, chunk_id, _ in ordered)
+        if content_keys is not None:
+            content_keys.update((file_id, key) for key, (_, _, file_id) in best.items())
+        return [(file_id, chunk_id, score) for score, chunk_id, file_id in ordered]
 
     def _vector_blocks(
         self, scope: SearchScope, cancelled: Callable[[], bool]
@@ -308,7 +404,13 @@ class SemanticIndex:
     ) -> Iterator[_VectorBlock]:
         import numpy as np
 
-        with closing(self.store.embeddings(READ_FINGERPRINTS, scope, chunk_ids=chunk_ids)) as rows:
+        if scope.content_hash is not None:
+            vectors = self.store.embeddings(
+                READ_FINGERPRINTS, scope, chunk_ids=chunk_ids, cancelled=cancelled
+            )
+        else:
+            vectors = self.store.embeddings(READ_FINGERPRINTS, scope, chunk_ids=chunk_ids)
+        with closing(vectors) as rows:
             while not cancelled() and (batch := list(islice(rows, RANK_BATCH))):
                 files, chunks, vectors = zip(*batch, strict=True)
                 matrix = np.frombuffer(b"".join(vectors), dtype="<f4").reshape(-1, DIMENSIONS)

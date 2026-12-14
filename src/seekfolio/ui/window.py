@@ -8,6 +8,7 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 from PySide6.QtCore import QEvent, QSize, Qt, QThread, QTimer, QUrl
@@ -58,7 +59,7 @@ from seekfolio.library import (
 )
 from seekfolio.organize import OrganizationSnapshot
 from seekfolio.qa import Questions, RemoteSettings
-from seekfolio.search import MAX_QUERY_CHARS, Search, SearchResult
+from seekfolio.search import MAX_QUERY_CHARS, Search
 from seekfolio.storage import FileRecord, LocalStore, Passage, Source, StorageStatus
 from seekfolio.text_index import highlight_terms
 from seekfolio.ui.image_viewer import ImagePreview
@@ -84,6 +85,7 @@ from seekfolio.windows import (
     CAPTION_HEIGHT,
     IntegratedCaption,
     common_locations,
+    legacy_startup_registered,
     set_startup,
     starts_with_windows,
 )
@@ -160,16 +162,24 @@ class Task(QThread):
         parent: QWidget,
         operation: Callable[[Callable[[], bool]], Any],
         completed: Callable[[Any], None],
+        cancel_event: Event | None = None,
     ) -> None:
         super().__init__(parent)
         self.operation = operation
         self.completed = completed
+        self.cancel_event = cancel_event if cancel_event is not None else Event()
         self.result = None
         self.error = ""
 
+    def interrupt(self) -> None:
+        self.cancel_event.set()
+        self.requestInterruption()
+
     def run(self) -> None:
         try:
-            self.result = self.operation(self.isInterruptionRequested)
+            self.result = self.operation(
+                lambda: self.cancel_event.is_set() or self.isInterruptionRequested()
+            )
         except FileAccessError as error:
             self.error = str(error)
         except Exception:
@@ -197,6 +207,12 @@ class MainWindow(QMainWindow):
         self.monitor = ContinuousIndex(self.library, self.search.semantic) if monitor else None
         self.tray: QSystemTrayIcon | None = None
         self.task: Task | None = None
+        self._task_cancellable = False
+        self._task_cancelled = False
+        self._task_cancel_notice = ""
+        self._displayed_search_context = None
+        self._pending_scope_query: str | None = None
+        self._busy_states = []
         self.catalog_task: Task | None = None
         self.preview_task: Task | None = None
         self.organization_task: Task | None = None
@@ -230,7 +246,9 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(920, 580)
         self.setStyleSheet(WINDOW_STYLE)
         self.statusBar().messageChanged.connect(
-            lambda message: self.statusBar().setVisible(bool(message))
+            lambda message: self.statusBar().setVisible(
+                bool(message) or (self.task is not None and self._task_cancellable)
+            )
         )
         self.statusBar().hide()
         # Keep the PySide wrapper alive with its accessibility hints child.
@@ -261,12 +279,16 @@ class MainWindow(QMainWindow):
         self.organize_page = OrganizePage()
         self.settings_page = SettingsPage(storage_status, paths.root, self.remote)
         self.settings_page.image_model_status.setText(
-            "已启用 · MobileNetV3-Small · CPU"
-            if image_model_installed(paths.image_model)
-            else "未启用 · 缺少本地图片分类模型"
+            (
+                "已启用 · MobileNetV3-Small · CPU"
+                + (f" · {paths.image_model_notice}" if paths.image_model_notice else "")
+            )
+            if paths.image_model_valid is not False and image_model_installed(paths.image_model)
+            else "未启用 · " + (paths.image_model_notice or "缺少本地图片分类模型")
         )
         self.settings_page.startup.setVisible(startup_allowed)
         self.settings_page.startup.setChecked(startup_allowed and starts_with_windows())
+        self.settings_page.legacy_startup_notice.setVisible(legacy_startup_registered())
         self.settings_page.pause.setVisible(self.monitor is not None)
         self.settings_page.pause.setChecked(self.monitor is not None and self.monitor.paused)
         bodies = (self.library_page, self.search_page, self.organize_page, self.settings_page)
@@ -295,6 +317,10 @@ class MainWindow(QMainWindow):
         self.cancel_duplicate_scan.clicked.connect(self._cancel_duplicate_scan)
         self.statusBar().addPermanentWidget(self.cancel_duplicate_scan)
         self.cancel_duplicate_scan.hide()
+        self.cancel_search = button("取消检索或问答", "CancelSearchTask")
+        self.cancel_search.clicked.connect(self._cancel_search)
+        self.statusBar().addPermanentWidget(self.cancel_search)
+        self.cancel_search.hide()
         self.preview = QPlainTextEdit()
         self.preview.setObjectName("SourcePreview")
         self.preview.setAccessibleName("引用对应的原文")
@@ -307,6 +333,28 @@ class MainWindow(QMainWindow):
         self._show_page(selected)
         self.navigation.currentRowChanged.connect(self._navigate)
         self._connect_actions()
+        self._busy_controls = (
+            self.library_page.import_button,
+            self.library_page.common_button,
+            self.library_page.link_button,
+            self.library_page.refresh_button,
+            self.library_page.preview_button,
+            self.library_page.retry_button,
+            self.search_page.find_button,
+            self.search_page.ask_action,
+            self.search_page.ask_button,
+            self.settings_page.remote,
+            self.settings_page.pause,
+            self.settings_page.startup,
+            self.settings_page.exclusions_button,
+            self.settings_page.retry_button,
+            self.settings_page.unlink_button,
+            self.tags_button,
+            self.ask_file,
+        )
+        self.library_page.files.currentItemChanged.connect(self._guard_busy_controls)
+        self.settings_page.tasks.currentItemChanged.connect(self._guard_busy_controls)
+        self.search_page.results.currentItemChanged.connect(self._guard_busy_controls)
         self._reload_library()
         if PAGES[selected].key == "organize":
             self._reload_organization()
@@ -598,6 +646,7 @@ class MainWindow(QMainWindow):
         elif page.key == "settings":
             self._task_detail()
             self.settings_page.model_status.setText(self.search.semantic.status)
+        self._guard_busy_controls()
 
     def _size_search_split(self) -> None:
         splitter = self.search_page.splitter
@@ -665,6 +714,12 @@ class MainWindow(QMainWindow):
         search.scope_changed.connect(self._search_scope_changed)
         search.ask_action.triggered.connect(lambda: self._search(True))
         search.scope_button.clicked.connect(lambda: search.choose_scope(self.store))
+        search.scope_button.clicked.connect(self._mark_search_results_stale)
+        search.query.textChanged.connect(self._mark_search_results_stale)
+        search.mode.currentIndexChanged.connect(self._mark_search_results_stale)
+        search.file_type.currentIndexChanged.connect(self._mark_search_results_stale)
+        search.source.currentIndexChanged.connect(self._mark_search_results_stale)
+        search.sort.currentIndexChanged.connect(self._mark_search_results_stale)
         search.locate_action.triggered.connect(lambda: self._locate(self._result_file()))
         search.results.currentItemChanged.connect(
             lambda current, _: self.ask_file.setEnabled(current is not None)
@@ -779,9 +834,17 @@ class MainWindow(QMainWindow):
         completed: Callable[[Any], None],
         *,
         writes: bool = False,
+        cancellable: bool = False,
+        cancel_notice: str = "",
+        cancel_event: Event | None = None,
     ) -> None:
-        if self.task is not None or self.closing:
+        if self.closing:
             return
+        if self.task is not None:
+            self.statusBar().showMessage("当前操作尚未结束，请先取消或等待完成。", 5000)
+            return
+        if writes and cancellable:
+            raise ValueError("Writing tasks cannot use the search cancellation control")
 
         def run(stop: Callable[[], bool]) -> Any:
             with (
@@ -789,11 +852,48 @@ class MainWindow(QMainWindow):
             ):
                 return None if stop() else operation(stop)
 
-        self.task = Task(self, run, completed)
+        self._task_cancellable = cancellable
+        self._task_cancelled = False
+        self._task_cancel_notice = cancel_notice
+        self.task = Task(self, run, completed, cancel_event)
         self.task.finished.connect(self._finished)
-        self._enable_actions(False)
+        if cancellable:
+            self._set_search_busy(True)
+            self.cancel_search.setEnabled(True)
+            self.cancel_search.show()
+        else:
+            self._enable_actions(False)
         self.statusBar().showMessage(message)
         self.task.start()
+
+    def _set_search_busy(self, busy: bool) -> None:
+        if busy:
+            self._busy_states = [(control, control.isEnabled()) for control in self._busy_controls]
+            self.organize_page.setEnabled(False)
+            self.organize_page.details.setEnabled(False)
+            self._guard_busy_controls()
+            return
+        organize_enabled = self.organization_task is None
+        self.organize_page.setEnabled(organize_enabled)
+        self.organize_page.details.setEnabled(organize_enabled)
+        for control, enabled in self._busy_states:
+            control.setEnabled(enabled)
+        self._busy_states = []
+        self.library_page._update_actions()
+        self.settings_page._update_actions()
+        self.ask_file.setEnabled(self._result_file() is not None)
+
+    def _guard_busy_controls(self, *_args: object) -> None:
+        if self.task is not None and self._task_cancellable:
+            for control in self._busy_controls:
+                control.setEnabled(False)
+
+    def _cancel_search(self) -> None:
+        if self.task is not None and self._task_cancellable:
+            self._task_cancelled = True
+            self.task.interrupt()
+            self.cancel_search.setEnabled(False)
+            self.statusBar().showMessage("正在取消检索或问答…")
 
     def _enable_actions(self, enabled: bool) -> None:
         for page in (
@@ -814,18 +914,38 @@ class MainWindow(QMainWindow):
         if task is None:
             return
         task.wait()
+        cancellable, cancelled = self._task_cancellable, self._task_cancelled
+        cancel_notice = self._task_cancel_notice
         self.task = None
+        self._task_cancellable = False
+        self._task_cancelled = False
+        self._task_cancel_notice = ""
         task.deleteLater()
         if self.closing:
             self.close()
             return
-        self._enable_actions(True)
+        if cancellable:
+            self._set_search_busy(False)
+            self.cancel_search.hide()
+        else:
+            self._enable_actions(True)
         self.statusBar().clearMessage()
         self.settings_page.model_status.setText(self.search.semantic.status)
-        if task.error:
+        if cancelled:
+            if cancel_notice:
+                note = self.search_page.note.text()
+                self.search_page.note.setText(f"{note}\n{cancel_notice}" if note else cancel_notice)
+            self.statusBar().showMessage(cancel_notice or "已取消检索或问答。", 8000)
+        elif task.error:
             self.statusBar().showMessage(task.error, 8000)
         else:
             task.completed(task.result)
+        pending_query = self._pending_scope_query
+        self._pending_scope_query = None
+        if pending_query and self.task is None and self.pages.currentWidget() is self.search_page:
+            self._search(False, query=pending_query)
+        if self.task is None:
+            self._start_catalog_task()
         if self._organization_pending:
             self._organization_pending = False
             if PAGES[self.pages.currentIndex()].key == "organize":
@@ -984,7 +1104,7 @@ class MainWindow(QMainWindow):
         if self.monitor is not None:
             self.monitor.request_stop()
         if self.task is not None:
-            self.task.requestInterruption()
+            self.task.interrupt()
             self.statusBar().showMessage("当前操作结束后关闭窗口。")
             event.ignore()
             return
@@ -1041,7 +1161,7 @@ class MainWindow(QMainWindow):
                 logging.getLogger(__name__).exception("Could not save SeekFolio navigation")
             self._pending_page = None
         if self.task is not None:
-            self.task.requestInterruption()
+            self.task.interrupt()
             self.task.wait()
         if self._shutdown_task is not None:
             self._shutdown_task.wait()
@@ -1058,10 +1178,11 @@ class MainWindow(QMainWindow):
         if self.catalog_task is not None:
             return
         load = self._catalog_pending and not self.closing and not self._filter_delay.isActive()
-        preference = self._pending_page
+        preference = self._pending_page if self.task is None else None
         if not load and preference is None:
             return
-        self._pending_page = None
+        if preference is not None:
+            self._pending_page = None
         if load:
             self._catalog_pending = False
         request = self._catalog_request
@@ -1154,6 +1275,7 @@ class MainWindow(QMainWindow):
 
     def _after_index(self, _result: object = None) -> None:
         self._reload_library()
+        self._displayed_search_context = None
         self.search_page.clear_results()
         if self.pages.currentIndex() == 1:
             self._reset_detail()
@@ -1307,7 +1429,7 @@ class MainWindow(QMainWindow):
 
     def _cancel_duplicate_scan(self) -> None:
         if self.task is not None:
-            self.task.requestInterruption()
+            self.task.interrupt()
             self.cancel_duplicate_scan.setEnabled(False)
             self.statusBar().showMessage("正在取消重复文件扫描…")
 
@@ -1467,46 +1589,89 @@ class MainWindow(QMainWindow):
 
         self._start(f"正在{action}…", execute, show, writes=True)
 
+    def _mark_previous_search(self) -> None:
+        note = self.search_page.note.text()
+        if not note.startswith("上一轮结果"):
+            self.search_page.note.setText(f"上一轮结果：{note}" if note else "上一轮结果")
+
+    def _mark_search_results_stale(self, *_args: object) -> None:
+        if self._displayed_search_context is not None:
+            page = self.search_page
+            current = (page.query.text().strip(), *page.filters())
+            if current != self._displayed_search_context:
+                self._mark_previous_search()
+
     def _search_scope_changed(self) -> None:
         page = self.search_page
         if page.last_search is not None:
-            self._search(False, query=page.last_search.query)
+            if self.task is not None:
+                self._pending_scope_query = page.last_search.query
+                self._mark_previous_search()
+            else:
+                self._search(False, query=page.last_search.query)
 
     def _search(self, ask: bool, *, query: str | None = None) -> None:
-        if self.task is not None or self.closing:
-            return
         page = self.search_page
+        if self.closing:
+            return
+        if self.task is not None:
+            self.statusBar().showMessage("当前操作尚未结束，请先取消或等待完成。", 5000)
+            return
+        input_at_start = page.query.text().strip()
         query = (page.query.text() if query is None else query).strip()
         if not query:
             page.query.setFocus()
             return
-        if self.pages.currentWidget() is page:
-            self._reset_detail()
-        page.clear_results(keep_saved_search=ask)
         mode, scope = page.filters()
+        if page.last_search is not None or page.results.count() or page.answer.toPlainText():
+            self._mark_previous_search()
+
+        def show(result: Any) -> None:
+            if page.query.text().strip() != input_at_start:
+                self.statusBar().showMessage("检索条件已改变，请重新检索。", 5000)
+                return
+            if page.filters() != (mode, scope):
+                self._pending_scope_query = query
+                return
+            if self.pages.currentWidget() is page:
+                self._reset_detail()
+            self._displayed_search_context = (query, mode, scope)
+            if ask:
+                page.show_answer(result)
+            else:
+                page.show_search(result, query, scope)
+
         if ask:
             remote = self.remote if self.settings_page.remote.isChecked() else None
+            cancel_event = Event()
             self._start(
                 "正在检索证据并生成问答…",
                 lambda stop: self.questions.ask(
-                    query, mode, scope, remote, stop, wait_for_vectors=self.monitor is None
+                    query,
+                    mode,
+                    scope,
+                    remote,
+                    stop,
+                    wait_for_vectors=self.monitor is None,
+                    cancel_event=cancel_event,
                 ),
-                page.show_answer,
+                show,
+                cancellable=True,
+                cancel_notice="已取消等待；已发送的远程请求可能仍在处理。" if remote else "",
+                cancel_event=cancel_event,
             )
         else:
-
-            def show(result: SearchResult) -> None:
-                if page.filters()[1] == scope:
-                    page.show_search(result, query, scope)
-                else:
-                    self._search(False, query=query)
-
             self._start(
                 "正在检索资料库…",
                 lambda stop: self.search.find(
-                    query, mode, scope, cancelled=stop, wait_for_vectors=self.monitor is None
+                    query,
+                    mode,
+                    scope,
+                    cancelled=stop,
+                    wait_for_vectors=self.monitor is None,
                 ),
                 show,
+                cancellable=True,
             )
 
     def _preview_file(self) -> None:

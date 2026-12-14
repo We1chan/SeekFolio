@@ -13,7 +13,7 @@ from time import monotonic
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
-from seekfolio.documents import EXTENSIONS, file_extension
+from seekfolio.documents import EXTENSIONS, DocumentParser, file_extension
 from seekfolio.embeddings import ModelError, SemanticIndex
 from seekfolio.library import Library
 from seekfolio.storage import Source
@@ -60,7 +60,9 @@ class ContinuousIndex:
     def __init__(self, library: Library, semantic: SemanticIndex | None = None) -> None:
         self.library = library
         self.store = library.store
-        self.semantic = semantic or SemanticIndex(library.paths.model, self.store)
+        self.semantic = semantic or SemanticIndex(
+            library.paths.model, self.store, source_notice=library.paths.model_notice
+        )
         self._closing = Event()
         self._paused = Event()
         if self.store.get_preference("pause_monitoring") == "1":
@@ -74,6 +76,7 @@ class ContinuousIndex:
         self._changed: dict[int, set[Path]] = defaultdict(set)
         self._trees: dict[int, float] = {}
         self._jobs: dict[int, Generator[None]] = {}
+        self._parser: DocumentParser | None = None
         self._source_roots: tuple[tuple[Path, int], ...] = ()
         self._observer = Observer(timeout=0.5)
         self._watches = {}
@@ -102,6 +105,7 @@ class ContinuousIndex:
         for job in self._jobs.values():
             job.close()
         self._jobs.clear()
+        self._close_parser()
         self._vector_thread.join()
         self._observer.stop()
         self._observer.join()
@@ -179,6 +183,11 @@ class ContinuousIndex:
 
     def _cancelled(self) -> bool:
         return self._closing.is_set() or self.paused or self._foreground.is_set()
+
+    def _close_parser(self) -> None:
+        if self._parser is not None:
+            parser, self._parser = self._parser, None
+            parser.close()
 
     def _drain(self) -> tuple[set[int], dict[int, set[Path]]]:
         with self._events:
@@ -281,7 +290,9 @@ class ContinuousIndex:
                     previous = self._jobs.pop(source.id, None)
                     if previous is not None:
                         previous.close()
-                    self._jobs[source.id] = self.library.index_registered(source)
+                    if self._parser is None:
+                        self._parser = self.library._document_parser()
+                    self._jobs[source.id] = self.library.index_registered(source, self._parser)
         for source_id in trees - {source.id for source in scans}:
             if source_id in ids:
                 self.mark_tree(source_id)
@@ -295,7 +306,20 @@ class ContinuousIndex:
                 return
             source_id = next(iter(self._jobs), None)
             if source_id is None:
+                self._close_parser()
                 return
             job = self._jobs[source_id]
-            if next(job, False) is False:
+            try:
+                finished = next(job, False) is False
+            except BaseException:
                 del self._jobs[source_id]
+                if not self._jobs:
+                    self._close_parser()
+                raise
+            if finished:
+                del self._jobs[source_id]
+            else:
+                # A long-running source must not hold later sources behind it.
+                self._jobs[source_id] = self._jobs.pop(source_id)
+        if not self._jobs:
+            self._close_parser()

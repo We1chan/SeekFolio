@@ -28,3 +28,51 @@ jobs:
         run: uv run --locked pytest
       - name: Build source and wheel packages
         run: uv build --no-sources
+
+  real-model-regression:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      SEEKFOLIO_EMBED_DEVICE: cpu
+      SEEKFOLIO_TEST_MODEL: ${{ github.workspace }}\data\ci-model\models\bge-small-zh-v1.5.onnx
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.11.21"
+      - name: Install locked dependencies
+        run: uv sync --locked
+      - name: Download and verify the pinned BGE model
+        run: uv run --locked python -m seekfolio --install-model --data-dir .\data\ci-model
+      - name: Run the real-model test without skips
+        run: |
+          if (-not (Test-Path -LiteralPath $env:SEEKFOLIO_TEST_MODEL -PathType Leaf)) {
+            throw 'The verified BGE model is missing.'
+          }
+          uv run --locked pytest -q tests/test_library.py::test_real_model_supports_semantic_and_hybrid_search --junitxml=data/ci-model/model-test.xml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [xml]$modelReport = Get-Content -Raw -LiteralPath 'data/ci-model/model-test.xml'
+          $suite = $modelReport.SelectSingleNode('/testsuites/testsuite')
+          if ($null -eq $suite -or [int]$suite.GetAttribute('tests') -ne 1 -or [int]$suite.GetAttribute('skipped') -ne 0) {
+            throw 'The real-model test was not executed successfully.'
+          }
+      - name: Evaluate the independent synthetic holdout
+        run: |
+          uv run --locked python -m samples.evaluate --corpus samples/holdout_synthetic.json --model $env:SEEKFOLIO_TEST_MODEL --output data/ci-model/holdout.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $holdout = Get-Content -Raw -LiteralPath 'data/ci-model/holdout.json' | ConvertFrom-Json
+          if ($null -eq $holdout.model -or $null -ne $holdout.modes.semantic.skipped -or $null -ne $holdout.modes.hybrid.skipped) {
+            throw 'The synthetic holdout did not run all model-based modes.'
+          }
+          # Broad collapse gates on a small synthetic sample, not product quality targets.
+          if ($null -eq $holdout.modes.keyword.hit_at_5 -or $holdout.modes.keyword.hit_at_5 -lt 0.40 -or
+              $null -eq $holdout.modes.semantic.hit_at_5 -or $holdout.modes.semantic.hit_at_5 -lt 0.65 -or
+              $null -eq $holdout.modes.hybrid.hit_at_5 -or $holdout.modes.hybrid.hit_at_5 -lt 0.65) {
+            throw 'The synthetic holdout retrieval score fell below the coarse regression gate.'
+          }
+          foreach ($mode in @($holdout.modes.keyword, $holdout.modes.semantic, $holdout.modes.hybrid)) {
+            if ($null -eq $mode.no_answer_returned_rate -or $mode.no_answer_returned_rate -gt 0.80) {
+              throw 'The synthetic holdout no-answer rate exceeded the coarse regression gate.'
+            }
+          }

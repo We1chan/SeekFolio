@@ -1,5 +1,68 @@
 # 进度与验收记录
 
+## 与远端 main 整合验证 · 2026-12-14
+
+在独立工作目录整合安装包与检索改进，保留远端的 SQLite 结构版本 10、OCR 续扫、检索排序、非阻塞预览和新版 PDF 阅读器。使用固定 BGE 权重、CPU 与 Qt 离屏平台运行全量回归：200 项通过、0 项跳过，耗时 328.34 秒。Ruff 检查、格式检查、`uv lock --check` 和 `uv build --no-sources` 均通过；源码包与 wheel 的条目检查未发现资料库、模型或安装程序。
+
+已重建当前合并版本的 Windows 安装包，复制到 `dist/SeekFolio-0.1.0.dev3-merged-Setup.exe`，大小 239,532,155 字节，SHA-256 为 `8b661a2da0b3478de1a7cfa05a0e4a7a3120f31bcd4aeb3ec4a113f12ccf1677`；安装包未签名，构建产物不纳入 Git。清除 Python 路径并使用隔离资料库后，打包工作进程的 `--check` 返回结构版本 10、FTS5 可用；同一 PDF 工作进程连续切换两份合成文档，按序渲染第一页及第二页并返回 PNG。该版本未重新执行安装、升级、卸载及 GUI 实测，下方记录属于合并前版本。
+
+合并后的真实 BGE 合成样例评测中，原样例集关键词、语义、混合检索的 Hit@5 分别为 27/32、27/32、31/32，5 条无答案查询均未返回结果；独立留出集分别为 17/25、21/25、24/25，三种模式的 5 条无答案查询各返回 2 条。样本量小且均为合成数据，不能作为真实资料库的质量结论。下方大资料库时间测量基于合并前的结构版本 9，不能直接视为当前版本的结果。
+
+## Windows 安装包与大资料库测量 · 2026-12-14
+
+以下记录基于当时的本地工作树（SQLite 结构版本 9）；与后续远端结构版本 10 合并后的版本需要重新构建和验收。
+
+### 安装包验收
+
+已生成 Windows x64 当前用户安装包 `dist/SeekFolio-0.1.0.dev3-Setup.exe`，大小 239,439,367 字节，SHA-256 为 `94f3f33b44d85d64d174f5444f01ea3b0b47fcc0c238b4d7c7298cfccb146f18`。安装包未签名；`dist/` 为本地构建产物，不纳入 Git。
+
+独立执行最终构建脚本后，另在隔离目录生成第二个 Setup，SHA-256 为 `7fb6e3463f839296c91907dde7cd1a6a95144727c92146b05e6eb76ab69f9c38`。只读检查确认重建 bundle 不含 `SeekFolioTester.exe` 和 `bundle_probe` 模块，GUI 与工作进程中的 `config`、`runtime` 和 `search` 冻结字节码与当前源码结构一致。两次安装包哈希不同，因此不能称为逐字节可复现；差异原因尚未确定。再次核对原正式安装包，其 SHA-256 未变。
+
+安装、升级和卸载在隔离目录及独立注册项下验证，覆盖已有资料库、链接与硬链接保护。正式安装版的工作进程验证了 OCR、画面标签模型、PDF 物理第 2 页和 FTS。独立桌面中，正式 GUI 使用预先导入的合成资料库检索“预约”，结果显示文件名及对应原文；导入由测试构建的后端入口另行验证，正式 GUI 的导入对话框和导航切换未自动化。该次正式 GUI 搜索结束后因托盘进程仍在运行，测试脚本回收了自己启动的进程。
+
+测试中曾打开一次合成 Qt 原生文件对话框；2026-12-14 13:49:43（Asia/Shanghai），当前用户共享的 `HKCU\Software\QtProject\OrganizationDefaults\FileDialog` 设置被写入。事前未保存原值，无法安全恢复。之后的 GUI 搜索没有再打开文件对话框，测试前后该项注册表内容摘要一致。
+
+### 全量回归
+
+Windows 环境以固定 BGE 权重、CPU 和 Qt 离屏平台运行最终全量回归：`uv run --locked pytest -q --junitxml=data/tmp/full-regression-20261214-8bdf2d.xml` **182 项通过、0 项跳过**，控制台耗时 379.91 秒；JUnit 记录 0 项失败、0 项错误。首轮有 8 项失败，原因是取消测试中的旧 `SimpleNamespace` 测试替身缺少安装版新增的路径属性；替换为真实 `AppPaths` 后，专项及全量复测通过。Ruff 检查、格式检查、`uv lock --check` 和 `uv build --no-sources` 均通过。GitHub Actions 尚未实际运行，本地既有改动仍未提交。
+
+随后发现构建脚本在恢复进程环境时，可能把原本不存在的环境变量恢复为空值；修复后以 Windows PowerShell 5.1 和 PowerShell 7 分别运行 `tests/test_build_script_environment.py`，2 项专项测试通过，并检查异常时工作目录与原有变量值。上述 182 项全量回归发生在新增这 2 项测试之前。
+
+### 大资料库测量
+
+两档大资料库的预热混合检索结果如下：
+
+| 合成规模 | 向量数据 | 应用服务 p95 | 后台索引场景桌面 p95 |
+| --- | ---: | ---: | ---: |
+| 1,000 文件、24,000 块 | 46.875 MiB | 1.879 秒 | 2.359 秒 |
+| 10,000 文件、400,000 块 | 781.25 MiB，超过 640 MiB 缓存上限 | 35.614 秒 | 42.848 秒 |
+
+每种应用服务测量 12 条预热查询，桌面场景各测 10 条；桌面窗口不显示，计时到结果列表更新，不包含最终屏幕绘制。超缓存后台场景仅 2/10 条后续查询期间发生目录修订，表中结果混合了有、无实际修订的查询，不是纯并发 p95。样本是合成 TXT，复用 16 个真实 BGE 主题向量，索引主体直接写入 SQLite；操作系统文件缓存未清空，测量来自源码环境而非安装版，不代表真实用户数据或实盘负载。逐项方法和结果见[桌面性能评测](performance.md)，本机原始报告保存在 Git 忽略的 `data/evaluation/large-design-20261214-c7c244b4b37e4402b816d8a0e5057211.json` 和 `data/evaluation/large-over-cache-20261214-5b33d47778414b0f90a132e29e5d5634.json`。
+
+## 资料库兼容、检索与交互优化 · 2026-12-11
+
+旧版数据库沿用原路径，新旧数据库冲突时要求核对；桌面入口和诊断共同检查两代锁。关键词与语义候选按内容组聚合，多来源索引轮流推进并共享解析器。检索和问答支持取消，PDF 预览使用一次文件快照并在返回前复核引用。
+
+以下为本轮阶段性隔离定向检查，均未访问日常资料库；后续增加了测试用例，最终测试总量见下表：
+
+| 检查 | 实际结果 |
+| --- | --- |
+| `pytest -q tests/test_legacy_compatibility.py tests/test_entry_point.py` | 12 项通过，覆盖旧库及未检查点 WAL、双库冲突、旧锁、默认路径和重复启动 |
+| `pytest -q tests/test_qa.py` | 17 项通过，覆盖远程取消、兼容回退、引用提示、重定向和响应大小限制 |
+| `pytest -q tests/test_preview_consistency.py tests/test_search_cancellation.py` | 23 项通过，覆盖 PDF 与文本预览期间重索引、引用字段变更及各检索阶段取消 |
+| PDF 单次快照和文件变更相关窗口测试 | 4 项通过，使用 Qt 离屏平台 |
+
+以上命令通过 `uv run --locked` 运行。后续在 Windows 使用经校验的固定 BGE 权重、`SEEKFOLIO_EMBED_DEVICE=cpu` 和 Qt 离屏平台完成本轮回归：
+
+| 检查 | 实际结果 |
+| --- | --- |
+| `uv run --locked pytest` | 161 项通过、0 项跳过，耗时 188.28 秒 |
+| Windows 原生 Qt 相关子集 | 17 项通过、16 项未选、0 项跳过 |
+| Ruff 检查、格式检查、`uv lock --check`、`uv build --no-sources` | 均通过 |
+| 源码包和 wheel 检查 | 两个包各 38 个条目，未发现 `data/`、数据库或模型权重；常见密钥模式未命中，不能据此排除所有凭据形式 |
+| wheel 隔离安装诊断 | 使用 `--no-deps` 安装到临时目录，复用项目依赖，确认从临时目录导入；独立数据库 `quick_check=ok`，FTS5 可用 |
+
+原合成集和独立合成留出集的最终单次测量见[检索评测](evaluation.md)；样本均为虚构，未模拟实盘负载。GitHub Actions 的真实模型任务已配置，尚未实际运行。
 ## 检索类型筛选 · 2026-12-11
 
 智能检索将文件类型合并为图片、文档、表格、PPT 和压缩文件。切换类型、来源或指定文件，以及清除范围，都会以已提交的检索词刷新结果。从问答返回时，如范围已变更，按当前范围重新检索。
@@ -155,7 +218,7 @@ Windows 桌面窗口使用隔离资料库导入三份示例 TXT，以“进程�
 
 混合检索的实盘 Hit@5 从 33/36 升至 34/36，最终复测在后台扫描运行时的 p95 为 2.91 秒，基线为 26.63 秒。预计无答案的 6 条中仍有 5 条返回结果。关键词、语义与混合的详细测量见 [检索评测](evaluation.md)。
 
-Ruff 检查与格式检查、锁文件校验和源码包及 wheel 构建通过。pytest 复跑 29 项通过，真实模型用例因未设置 `FILEMIND_TEST_MODEL` 跳过。
+Ruff 检查与格式检查、锁文件校验和源码包及 wheel 构建通过。pytest 复跑 29 项通过，真实模型用例因未设置 `SEEKFOLIO_TEST_MODEL` 跳过。
 
 本机原生窗口验证了混合检索、按行范围预览、离线问答摘录和排除目录对话框。设置页显示迁移后的数据路径与 DirectML 推理设备。
 
@@ -191,7 +254,7 @@ Ruff 检查与格式检查、锁文件校验和源码包及 wheel 构建通过�
 | 检查 | 实际结果 |
 | --- | --- |
 | `uv sync --locked`、`uv lock --check`、Ruff 检查和格式检查 | 通过 |
-| `uv run --locked pytest` | 18 项通过，包含以 `FILEMIND_TEST_MODEL` 指定真实本地模型的检索用例 |
+| `uv run --locked pytest` | 18 项通过，包含以 `SEEKFOLIO_TEST_MODEL` 指定真实本地模型的检索用例 |
 | `QT_QPA_PLATFORM=windows` 下运行 `uv run --locked pytest -q -p no:faulthandler tests/test_window.py` | 3 项通过，覆盖窗口导航、数据目录入口、导入、检索、问答摘录和原文预览 |
 | 桌面启动与退出 | 隔离目录启动成功，关闭后退出码为 0 并释放目录锁 |
 | `uv build --no-sources` | 生成源码包和 wheel，wheel 中的词表通过 SHA-256 核对 |
@@ -213,8 +276,8 @@ Ruff 检查与格式检查、锁文件校验和源码包及 wheel 构建通过�
 | 检查 | 实际结果 |
 | --- | --- |
 | `uv sync --locked` 与 `uv lock --check` | 通过，按锁文件安装 |
-| `uv run --locked filemind` | Windows 窗口与测试数据库创建成功，关闭后退出码为 0 |
-| `uv run --locked python -m filemind --check --data-dir .\data\check` | 结构版本 1，FTS5 探测为可用 |
+| `uv run --locked seekfolio` | Windows 窗口与测试数据库创建成功，关闭后退出码为 0 |
+| `uv run --locked python -m seekfolio --check --data-dir .\data\check` | 结构版本 1，FTS5 探测为可用 |
 | `uv run --locked ruff check .` 与 `uv run --locked ruff format --check .` | 通过 |
 | `uv run --locked pytest` | 5 项通过，覆盖诊断、数据存储、导航与数据目录按钮 |
 | `QT_QPA_PLATFORM=windows` 下运行 `uv run --locked pytest -q -p no:faulthandler tests/test_window.py` | 两项窗口测试通过。启用 pytest 异常处理器的首次运行输出 `0x8001010D` COM 诊断，测试进程正常结束 |

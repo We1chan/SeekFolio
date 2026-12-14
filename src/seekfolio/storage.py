@@ -4,7 +4,7 @@ import hashlib
 import json
 import sqlite3
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -279,6 +279,7 @@ class SearchScope:
     content_only: bool = False
     source_id: int | None = None
     extensions: tuple[str, ...] = ()
+    content_hash: str | None = None
 
     def clause(self, *, catalog: bool = False) -> tuple[str, list[str | int]]:
         if catalog:
@@ -301,6 +302,9 @@ class SearchScope:
         if self.source_id is not None:
             conditions.append("f.source_id = ?")
             parameters.append(self.source_id)
+        if self.content_hash is not None:
+            conditions.extend(("f.sha256 = ?", "f.size > 0"))
+            parameters.append(self.content_hash)
         if self.file_ids is not None:
             if self.file_ids:
                 conditions.append(f"f.id IN ({','.join('?' for _ in self.file_ids)})")
@@ -1109,6 +1113,31 @@ class LocalStore:
             )
             return {row["chunk_id"]: _passage(row) for row in rows}
 
+    def valid_chunk_owners(
+        self,
+        chunk_ids: set[int],
+        scope: SearchScope,
+        cancelled: Callable[[], bool],
+    ) -> dict[int, int]:
+        if not chunk_ids:
+            return {}
+        clause, parameters = scope.clause()
+        with self._session() as connection:
+            connection.set_progress_handler(lambda: int(cancelled()), 1000)
+            try:
+                rows = connection.execute(
+                    f"SELECT c.id, f.id {_PASSAGES} "
+                    f"WHERE c.id IN (SELECT value FROM json_each(?)) AND {clause}",
+                    (json.dumps(list(chunk_ids)), *parameters),
+                )
+                return {chunk_id: file_id for chunk_id, file_id in rows}
+            except sqlite3.OperationalError:
+                if not cancelled():
+                    raise
+                return {}
+            finally:
+                connection.set_progress_handler(None, 0)
+
     def keyword_ranks(
         self,
         query: str,
@@ -1116,33 +1145,105 @@ class LocalStore:
         budget: int = 6000,
         *,
         terms: tuple[str, ...] = (),
+        passages_per_file: int = 1,
+        current: Callable[[FileRecord], bool] | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> list[tuple[int, int]]:
-        if not self.fts5_available or not query:
+        if not self.fts5_available or not query or budget <= 0:
             return []
         clause, parameters = scope.clause()
-        ranked = f"""SELECT f.id AS file_id, c.id AS chunk_id, bm25(chunk_fts, 3.0, 1.0) AS score
+        ranked = f"""SELECT f.*, src.path AS source_path, c.id AS chunk_id,
+            c.name_terms AS chunk_name_terms, c.body_terms AS chunk_body_terms,
+            bm25(chunk_fts, 3.0, 1.0) AS score
             {_PASSAGES} JOIN chunk_fts ON chunk_fts.rowid = c.id
-            WHERE chunk_fts MATCH ? AND {clause} ORDER BY score, c.id LIMIT ?"""
-        values = (query, *parameters, budget)
-        with self._session() as connection:
-            if not terms:
-                return [
-                    (row["file_id"], row["chunk_id"]) for row in connection.execute(ranked, values)
-                ]
-            # Check coverage only on the scoped BM25 shortlist.
-            rows = connection.execute(
-                f"""WITH ranked AS MATERIALIZED ({ranked})
-                SELECT r.file_id, r.chunk_id, c.name_terms, c.body_terms
-                FROM ranked r JOIN chunks c ON c.id = r.chunk_id ORDER BY r.score, r.chunk_id""",
-                values,
+            WHERE chunk_fts MATCH ? AND {clause} ORDER BY score, c.id"""
+        query_terms = set(terms)
+        minimum = (len(query_terms) + 1) // 2
+        groups: dict[str | int, tuple[int, int]] = {}
+        rows: list[tuple[float, int, int]] = []
+        unfinished = 0
+
+        def enough_terms(row: sqlite3.Row) -> bool:
+            return (
+                not terms
+                or len(
+                    query_terms.intersection(
+                        (row["chunk_name_terms"] + " " + row["chunk_body_terms"]).split()
+                    )
+                )
+                >= minimum
             )
-            query_terms = set(terms)
-            minimum = (len(query_terms) + 1) // 2
-            return [
-                (file_id, chunk_id)
-                for file_id, chunk_id, name, body in rows
-                if len(query_terms.intersection((name + " " + body).split())) >= minimum
-            ]
+
+        with self._session() as connection:
+            # A broad match may need to pass thousands of chunks from one file.
+            # Let SQLite spill its sort to disk rather than keeping it all in RAM.
+            connection.execute("PRAGMA temp_store = FILE")
+            if cancelled is not None:
+                connection.set_progress_handler(lambda: int(cancelled()), 1000)
+            try:
+                # Keep both passes on the same FTS and file snapshot.
+                connection.execute("BEGIN")
+                reached_budget = False
+                for row in connection.execute(ranked, (query, *parameters)):
+                    if cancelled is not None and cancelled():
+                        break
+                    if not enough_terms(row):
+                        continue
+                    file_id = row["id"]
+                    key = row["sha256"] if row["sha256"] and row["size"] else file_id
+                    group = groups.get(key)
+                    if group is None:
+                        if len(groups) >= budget or (
+                            current is not None and not current(_file(row))
+                        ):
+                            continue
+                        groups[key] = (file_id, 1)
+                        unfinished += passages_per_file > 1
+                        rows.append((row["score"], row["chunk_id"], file_id))
+                    elif group[0] == file_id and group[1] < passages_per_file:
+                        groups[key] = (file_id, group[1] + 1)
+                        unfinished -= group[1] + 1 == passages_per_file
+                        rows.append((row["score"], row["chunk_id"], file_id))
+                    if len(groups) >= budget:
+                        reached_budget = True
+                        break
+
+                if reached_budget and unfinished and not (cancelled and cancelled()):
+                    missing = {
+                        file_id: count
+                        for file_id, count in groups.values()
+                        if count < passages_per_file
+                    }
+                    seen = {chunk_id for _, chunk_id, _ in rows}
+                    # FTS-first is significantly faster than repeated FTS seeks for
+                    # common terms, and only returns rows from selected files.
+                    followup = f"""SELECT f.id AS file_id, c.id AS chunk_id,
+                        c.name_terms AS chunk_name_terms, c.body_terms AS chunk_body_terms,
+                        bm25(chunk_fts, 3.0, 1.0) AS score
+                        FROM chunk_fts JOIN chunks c ON c.id = chunk_fts.rowid
+                        JOIN sections s ON s.id = c.section_id JOIN files f ON f.id = s.file_id
+                        WHERE chunk_fts MATCH ? AND {clause}
+                        AND f.id IN (SELECT value FROM json_each(?)) ORDER BY score, c.id"""
+                    for row in connection.execute(
+                        followup, (query, *parameters, json.dumps(list(missing)))
+                    ):
+                        if cancelled is not None and cancelled():
+                            break
+                        file_id, chunk_id = row["file_id"], row["chunk_id"]
+                        if file_id not in missing or chunk_id in seen or not enough_terms(row):
+                            continue
+                        rows.append((row["score"], chunk_id, file_id))
+                        missing[file_id] += 1
+                        if missing[file_id] >= passages_per_file:
+                            del missing[file_id]
+                        if not missing:
+                            break
+            except sqlite3.OperationalError:
+                if cancelled is None or not cancelled():
+                    raise
+            finally:
+                connection.set_progress_handler(None, 0)
+        return [(file_id, chunk_id) for _, chunk_id, file_id in sorted(rows)]
 
     def catalog_ranks(self, query: str, scope: SearchScope, budget: int = 600) -> list[int]:
         if not self.fts5_available or not query:
@@ -1283,6 +1384,7 @@ class LocalStore:
         scope: SearchScope,
         *,
         chunk_ids: list[int] | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> Iterator[tuple[int, int, bytes]]:
         clause, parameters = scope.clause()
         fingerprints = (fingerprint,) if isinstance(fingerprint, str) else fingerprint
@@ -1291,13 +1393,28 @@ class LocalStore:
             clause += " AND c.id IN (SELECT value FROM json_each(?))"
             parameters.append(json.dumps(chunk_ids))
         with self._session() as connection:
-            rows = connection.execute(
-                f"""SELECT f.id, c.id, c.vector {_PASSAGES}
-                WHERE c.model_fingerprint IN ({fp_placeholders}) AND c.vector IS NOT NULL
-                  AND {clause} ORDER BY c.id""",
-                (*fingerprints, *parameters),
-            )
-            yield from map(tuple, rows)
+            if cancelled is not None:
+                connection.set_progress_handler(lambda: int(cancelled()), 1000)
+            try:
+                if scope.content_hash is not None:
+                    source = """FROM files f INDEXED BY files_by_hash
+                        JOIN sections s INDEXED BY sections_file ON s.file_id = f.id
+                        JOIN chunks c INDEXED BY chunks_section ON c.section_id = s.id"""
+                    order = ""
+                else:
+                    source, order = _PASSAGES, "ORDER BY c.id"
+                rows = connection.execute(
+                    f"""SELECT f.id, c.id, c.vector {source}
+                    WHERE c.model_fingerprint IN ({fp_placeholders}) AND c.vector IS NOT NULL
+                      AND {clause} {order}""",
+                    (*fingerprints, *parameters),
+                )
+                yield from map(tuple, rows)
+            except sqlite3.OperationalError:
+                if cancelled is None or not cancelled():
+                    raise
+            finally:
+                connection.set_progress_handler(None, 0)
 
     @contextmanager
     def _session(

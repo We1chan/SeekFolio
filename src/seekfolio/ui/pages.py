@@ -849,7 +849,16 @@ class SearchPage(QWidget):
         self.answer.hide()
         self.note.clear()
 
-    def show_search(self, result: SearchResult, query: str, scope: SearchScope) -> None:
+    def show_search(
+        self,
+        result: SearchResult,
+        query: str | None = None,
+        scope: SearchScope | None = None,
+    ) -> None:
+        if query is None:
+            query = self.query.text().strip()
+        if scope is None:
+            scope = self.filters()[1]
         self._show_search(_SearchView(result, query, scope))
 
     def _show_search(self, view: _SearchView) -> None:
@@ -972,6 +981,14 @@ class SettingsPage(QWidget):
         toggles.addWidget(self.startup)
         toggles.addStretch()
         state.addLayout(toggles)
+        self.legacy_startup_notice = label(
+            "检测到旧版 FileMind 登录启动项。请在 Windows 设置的启动应用中关闭旧项，避免重复运行。",
+            "Hint",
+            wrap=True,
+        )
+        self.legacy_startup_notice.setObjectName("LegacyStartupNotice")
+        self.legacy_startup_notice.hide()
+        state.addWidget(self.legacy_startup_notice)
         self.open_button = button("打开数据目录", "OpenData")
         self.open_button.setProperty("primary", True)
         self.exclusions_button = button("管理排除目录", "ManageExcludedDirectories")
