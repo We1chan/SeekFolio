@@ -1,6 +1,6 @@
 [project]
 name = "seekfolio"
-version = "0.1.0.dev3"
+version = "0.2.0.dev1"
 description = "Windows 桌面个人文件智能管理系统"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -33,11 +33,20 @@ dev = [
 ]
 
 [build-system]
-requires = ["uv_build>=0.11.21,<0.12"]
-build-backend = "uv_build"
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[tool.maturin]
+python-source = "src"
+module-name = "seekfolio._core"
+features = ["pyo3/extension-module"]
+locked = true
+include = ["src/seekfolio/resources/*"]
+exclude = ["data/**", "dist/**", "target/**", "**/__pycache__/**", "**/*.pyc"]
 
 [tool.uv]
 cache-dir = "data/cache/uv"
+cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "Cargo.lock" }, { file = "rust/**/*.rs" }]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

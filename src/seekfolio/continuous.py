@@ -13,9 +13,11 @@ from time import monotonic
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
+from seekfolio._core import Scheduler
 from seekfolio.documents import EXTENSIONS, file_extension
 from seekfolio.embeddings import ModelError, SemanticIndex
 from seekfolio.library import Library
+from seekfolio.neural import Encoder
 from seekfolio.storage import Source
 
 RECONCILE_SECONDS = 600
@@ -73,7 +75,9 @@ class ContinuousIndex:
         self._events = Lock()
         self._changed: dict[int, set[Path]] = defaultdict(set)
         self._trees: dict[int, float] = {}
-        self._jobs: dict[int, Generator[None]] = {}
+        self._jobs: dict[tuple[int, bool], Generator[None, None, bool]] = {}
+        self._scheduler = Scheduler()
+        self._warnings: set[int] = set()
         self._source_roots: tuple[tuple[Path, int], ...] = ()
         self._observer = Observer(timeout=0.5)
         self._watches = {}
@@ -81,6 +85,8 @@ class ContinuousIndex:
         self._vector_thread = Thread(
             target=self._run_embeddings, name="SeekFolio embeddings", daemon=True
         )
+        self.visual = Encoder(self.library.paths.model.parent, "clip")
+        self._visual_thread = Thread(target=self._run_visual, name="SeekFolio CLIP", daemon=True)
         self.error = ""
 
     @property
@@ -91,6 +97,7 @@ class ContinuousIndex:
         self._observer.start()
         self._thread.start()
         self._vector_thread.start()
+        self._visual_thread.start()
 
     def request_stop(self) -> None:
         self._closing.set()
@@ -103,6 +110,7 @@ class ContinuousIndex:
             job.close()
         self._jobs.clear()
         self._vector_thread.join()
+        self._visual_thread.join()
         self._observer.stop()
         self._observer.join()
 
@@ -219,6 +227,18 @@ class ContinuousIndex:
             self._wake.wait(wait)
             self._wake.clear()
 
+    def _run_visual(self):
+        while not self._closing.is_set():
+            delay = 5
+            if not self._cancelled() and self.visual.installed():
+                try:
+                    if self.visual.backfill(self.library, self._cancelled):
+                        delay = 0.3
+                except Exception:
+                    logging.getLogger(__name__).exception("CLIP indexing failed")
+                    delay = 60
+            self._closing.wait(delay)
+
     def _run_embeddings(self) -> None:
         retry_model_at = 0.0
         while not self._closing.is_set():
@@ -247,9 +267,10 @@ class ContinuousIndex:
     def _update(self, sources: list[Source], full: bool) -> None:
         trees, changes = self._drain()
         ids = {source.id for source in sources}
-        for source_id in list(self._jobs):
-            if source_id not in ids:
-                self._jobs.pop(source_id).close()
+        for key in list(self._jobs):
+            if key[0] not in ids:
+                self._jobs.pop(key).close()
+                self._warnings.discard(key[0])
         for source in sources:
             if self._cancelled():
                 self.refresh()
@@ -266,7 +287,7 @@ class ContinuousIndex:
         scans = [
             source
             for source in sources
-            if full or (source.id in trees and source.id not in self._jobs)
+            if full or (source.id in trees and all(key[0] != source.id for key in self._jobs))
         ]
         for source in scans:
             if self._cancelled():
@@ -278,10 +299,13 @@ class ContinuousIndex:
                 if self._cancelled():
                     break
                 if source.id in scanned and source.status in {"indexing", "failed"}:
-                    previous = self._jobs.pop(source.id, None)
-                    if previous is not None:
-                        previous.close()
-                    self._jobs[source.id] = self.library.index_registered(source)
+                    self._warnings.discard(source.id)
+                    for images in (False, True):
+                        key = (source.id, images)
+                        previous = self._jobs.pop(key, None)
+                        if previous is not None:
+                            previous.close()
+                        self._jobs[key] = self.library.index_registered(source, images=images)
         for source_id in trees - {source.id for source in scans}:
             if source_id in ids:
                 self.mark_tree(source_id)
@@ -293,9 +317,22 @@ class ContinuousIndex:
         for _ in range(INDEX_BATCH):
             if self._cancelled() or monotonic() >= deadline:
                 return
-            source_id = next(iter(self._jobs), None)
-            if source_id is None:
+            key = self._scheduler.next_job(list(self._jobs))
+            if key is None:
                 return
-            job = self._jobs[source_id]
-            if next(job, False) is False:
-                del self._jobs[source_id]
+            try:
+                next(self._jobs[key])
+            except StopIteration as done:
+                del self._jobs[key]
+                source_id = key[0]
+                if done.value:
+                    self._warnings.add(source_id)
+                if any(k[0] == source_id for k in self._jobs):
+                    continue
+                source = next((s for s in self.store.sources() if s.id == source_id), None)
+                if source is not None and source.status == "indexing":
+                    warning = source_id in self._warnings
+                    reason = source.reason + (
+                        " 部分文件在索引时移除，等待复查。" if warning else ""
+                    )
+                    self.store.update_source(source_id, "failed" if warning else "ready", reason)

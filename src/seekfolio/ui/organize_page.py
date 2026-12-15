@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLineEdit,
     QListWidgetItem,
+    QMenu,
     QPlainTextEdit,
     QSizePolicy,
     QTabWidget,
@@ -67,7 +68,14 @@ class OrganizePage(QWidget):
         files.addWidget(self.filter)
         files.addWidget(self.file_summary)
         files.addWidget(self.files, 1)
-        files.addLayout(_actions(self.preview, self.preview_folder))
+        self.smart = button("内容分析", "SmartActions")
+        self.menu = QMenu(self.smart)
+        self.smart.setMenu(self.menu)
+        self.classify = self.menu.addAction("按课程分类并预览")
+        self.rename = self.menu.addAction("按正文标题重命名并预览")
+        self.near = self.menu.addAction("对比勾选的相似文档")
+        self.space = self.menu.addAction("查看资料库空间占用")
+        files.addLayout(_actions(self.preview, self.preview_folder, self.smart))
 
         duplicates = self._tab("重复文件")
         self.duplicates = _list("DuplicateFiles", "完全重复文件的位置")
@@ -320,9 +328,9 @@ class OrganizePage(QWidget):
             for move in plan.items:
                 counts[move.state] += 1
                 status = _MOVE_STATUS[move.state]
-                folder = Path(move.destination).parent
+                folder = Path(move.destination)
                 item = _add_item(
-                    self.moves, f"{Path(move.origin).name}\n{status}  ·  目标目录  {folder}", move
+                    self.moves, f"{Path(move.origin).name}\n{status}  ·  目标  {folder}", move
                 )
                 item.setToolTip(f"{move.origin}\n→ {move.destination}\n{move.reason or status}")
             self.plan_summary.setText(

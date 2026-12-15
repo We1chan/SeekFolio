@@ -58,6 +58,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--data-dir", type=Path, help="指定应用数据目录")
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--check", action="store_true", help="检查本地存储和 FTS5 并退出")
+    actions.add_argument(
+        "--install-extra", choices=("clip", "reranker"), help="安装可选中文图文或精排模型"
+    )
     actions.add_argument("--install-model", action="store_true", help="下载并校验本地 BGE 权重")
     actions.add_argument(
         "--install-image-model", action="store_true", help="下载并校验本地图片分类模型"
@@ -78,6 +81,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             set_startup(args.enable_startup)
         except OSError as error:
             return report_startup_error(None, str(error))
+        return 0
+
+    if args.install_extra:
+        from seekfolio.neural import install
+
+        try:
+            install(AppPaths.resolve(args.data_dir).model.parent, args.install_extra)
+        except (OSError, ModelError) as exc:
+            return report_startup_error(None, f"模型安装失败：{exc}")
+        print(f"{args.install_extra} 已就绪")
         return 0
 
     if args.install_model or args.install_image_model:

@@ -2,17 +2,16 @@
 
 from __future__ import annotations
 
-import heapq
 import logging
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from contextlib import closing
-from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING
 
+from seekfolio._core import VectorIndex
 from seekfolio.model_files import ModelError, install_model_file, verified_bytes
 from seekfolio.storage import LocalStore, SearchScope
 from seekfolio.text_index import MAX_MODEL_TOKENS, bge_tokenizer
@@ -41,13 +40,6 @@ CPU_PROVIDER = "CPUExecutionProvider"
 GPU_PROVIDER = "DmlExecutionProvider"
 _QUERY_PREFIX = "为这个句子生成表示以用于检索相关文章："
 _DISABLED = "语义检索未启用"
-
-
-@dataclass(frozen=True, slots=True)
-class _VectorBlock:
-    files: tuple[int, ...]
-    chunks: tuple[int, ...]
-    matrix: NDArray[np.float32]
 
 
 def install_model(destination: Path) -> None:
@@ -141,9 +133,8 @@ class SemanticIndex:
         self.error = ""
         self._load_lock = Lock()
         self._vector_lock = Lock()
-        self._vector_key: tuple[int, SearchScope] | None = None
-        self._vectors: list[_VectorBlock] = []
-        self._chunk_ids: set[int] = set()
+        self._index: VectorIndex | None = None
+        self._revision = -1
 
     @property
     def status(self) -> str:
@@ -213,106 +204,62 @@ class SemanticIndex:
         min_cosine: float = MIN_COSINE,
     ) -> list[tuple[int, int, float]]:
         model = self._load()
-        import numpy as np
-
         if populate:
-            while not cancelled() and self.populate_batch(scope):
+            while not cancelled() and self.populate_batch(scope, cancelled=cancelled):
                 pass
         if cancelled():
             return []
         target = self._embed(model, [_QUERY_PREFIX + query])[0]
-
-        def scores() -> Iterator[tuple[float, int, int]]:
-            with closing(self._vector_blocks(scope, cancelled)) as blocks:
-                for block in blocks:
-                    similarities = np.einsum("ij,j->i", block.matrix, target)
-                    selected = np.flatnonzero(similarities >= min_cosine)
-                    yield from zip(
-                        map(float, -similarities[selected]),
-                        (block.chunks[i] for i in selected),
-                        (block.files[i] for i in selected),
-                        strict=True,
-                    )
-
-        with closing(scores()) as rows:
-            best = heapq.nsmallest(RANK_LIMIT, rows)
-        self.error = ""
-        return (
-            []
-            if cancelled()
-            else [(file_id, chunk_id, -neg_score) for neg_score, chunk_id, file_id in best]
-        )
-
-    def _vector_blocks(
-        self, scope: SearchScope, cancelled: Callable[[], bool]
-    ) -> Iterator[_VectorBlock]:
-        with self._vector_lock:
-            key = (self.store.vector_revision, scope)
-            if (
-                self._vector_key is not None
-                and self._vector_key[1] == scope
-                and self._vector_key != key
-            ):
-                revision, updates = self.store.vector_updates_since(self._vector_key[0])
-                if updates is not None and updates.isdisjoint(self._chunk_ids):
-                    with closing(
-                        self._read_vector_blocks(scope, cancelled, chunk_ids=sorted(updates))
-                    ) as rows:
-                        blocks = list(rows) if updates else []
-                    if cancelled():
-                        return
-                    total = sum(block.matrix.nbytes for block in (*self._vectors, *blocks))
-                    if total <= VECTOR_CACHE_BYTES and self.store.vector_revision == revision:
-                        self._vectors.extend(blocks)
-                        self._chunk_ids.update(
-                            chunk_id for block in blocks for chunk_id in block.chunks
-                        )
-                        self._vector_key = (revision, scope)
-                        key = self._vector_key
-            if self._vector_key == key:
-                for block in self._vectors:
-                    if cancelled():
-                        return
-                    yield block
-                return
-            self._vector_key = None
-            self._vectors.clear()
-            self._chunk_ids.clear()
-            total = 0
-            with closing(self._read_vector_blocks(scope, cancelled)) as blocks:
-                for block in blocks:
-                    total += block.matrix.nbytes
-                    if total <= VECTOR_CACHE_BYTES:
-                        self._vectors.append(block)
-                    elif self._vectors:
-                        self._vectors.clear()
-                    yield block
-            if (
-                not cancelled()
-                and self.store.vector_revision == key[0]
-                and total <= VECTOR_CACHE_BYTES
-            ):
-                self._vector_key = key
-                self._chunk_ids.update(
-                    chunk_id for block in self._vectors for chunk_id in block.chunks
+        try:
+            with self._vector_lock:
+                broad = scope.file_ids is None and (
+                    self._index is not None
+                    or scope in (SearchScope(), SearchScope(content_only=True))
                 )
-            else:
-                self._vectors.clear()
+                index = self._load_index(SearchScope() if broad else scope, cancelled)
+                if index is None or cancelled():
+                    return []
+                # Apply the allowlist before top-k selection even for a hot index.
+                allowed = self.store.scoped_ids(scope) if broad and scope != SearchScope() else None
+                rows = index.rank(target.tolist(), min_cosine, RANK_LIMIT, cancelled, allowed)
+        except (OSError, ValueError) as exc:
+            raise ModelError("本地向量缓存无法读取，请检查磁盘空间或重建索引。") from exc
+        self.error = ""
+        return [] if cancelled() else rows
 
-    def _read_vector_blocks(
-        self,
-        scope: SearchScope,
-        cancelled: Callable[[], bool],
-        *,
-        chunk_ids: list[int] | None = None,
-    ) -> Iterator[_VectorBlock]:
-        import numpy as np
-
-        with closing(self.store.embeddings(READ_FINGERPRINTS, scope, chunk_ids=chunk_ids)) as rows:
+    def _load_index(self, scope: SearchScope, cancelled: Callable[[], bool]) -> VectorIndex | None:
+        # Narrow searches never evict the full-library index. Scope-specific rows
+        # are read by file id, so tag, date, size and source changes apply immediately.
+        reusable = scope == SearchScope()
+        rev = self.store.vector_revision
+        cached = self._index if reusable else None
+        delta = None
+        if cached is not None:
+            if rev == self._revision:
+                return cached
+            rev, changes = self.store.vector_updates_since(self._revision)
+            if changes is not None and not cached.overlaps(list(changes)):
+                delta = sorted(changes)
+        if reusable:
+            self._index = None
+        if delta is None:
+            cached = None
+        index = (
+            cached
+            if cached is not None
+            else VectorIndex(
+                self.store.database_path.parent / "tmp",
+                VECTOR_CACHE_BYTES if reusable else 32 * 1024**2,
+            )
+        )
+        with closing(self.store.embeddings(READ_FINGERPRINTS, scope, chunk_ids=delta)) as rows:
             while not cancelled() and (batch := list(islice(rows, RANK_BATCH))):
-                files, chunks, vectors = zip(*batch, strict=True)
-                matrix = np.frombuffer(b"".join(vectors), dtype="<f4").reshape(-1, DIMENSIONS)
-                yield _VectorBlock(files, chunks, matrix)
+                index.append([(f, c) for f, c, _ in batch], b"".join(row[2] for row in batch))
+        if cancelled():
+            return None
+        if reusable and rev == self.store.vector_revision:
+            self._index, self._revision = index, rev
+        return index
 
     def populate_batch(
         self,
@@ -325,7 +272,10 @@ class SemanticIndex:
             return False
         model = self._load()
         batch_size = 32 if model.uses_gpu else 16
-        pending = self.store.embedding_inputs(FINGERPRINT, scope, limit=batch_size * batches)
+        names = {}
+        pending = self.store.embedding_inputs(
+            FINGERPRINT, scope, limit=batch_size * batches, names=names
+        )
         reusable = self.store.reusable_vectors(FINGERPRINT, [chunk_id for chunk_id, _ in pending])
         computed = {text: reusable[chunk_id] for chunk_id, text in pending if chunk_id in reusable}
         encoded = []
@@ -339,8 +289,11 @@ class SemanticIndex:
                 computed.update(zip(missing, (vector.tobytes() for vector in vectors), strict=True))
             encoded.extend((computed[text], chunk_id) for chunk_id, text in batch)
         if encoded:
-            self.store.set_embeddings(FINGERPRINT, encoded)
+            self.store.set_embeddings(FINGERPRINT, encoded, names=names)
         return bool(encoded)
+
+    def encode_texts(self, texts):
+        return self._embed(self._load(), texts)
 
     def _embed(self, model: BgeModel, texts: list[str]) -> NDArray[np.float32]:
         try:

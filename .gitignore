@@ -6,6 +6,9 @@ __pycache__/
 *.egg-info/
 /build/
 /dist/
+/target/
+*.pyd
+*.so
 
 # 本机数据、配置和模型
 /data/

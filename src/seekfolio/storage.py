@@ -10,7 +10,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
 
+from seekfolio import _core
 from seekfolio.documents import (
+    IMAGE_EXTENSIONS,
     LEGACY_OFFICE_EXTENSIONS,
     SHEET_EXTENSIONS,
     WORD_EXTENSIONS,
@@ -18,9 +20,10 @@ from seekfolio.documents import (
     file_extension,
 )
 from seekfolio.image_labels import image_label_keywords
-from seekfolio.text_index import TextChunk, catalog_terms, significant_terms
+from seekfolio.scope import SearchScope as SearchScope
+from seekfolio.text_index import TextChunk, catalog_terms, keyword_terms, significant_terms
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 OFFICE_PARSER_VERSION = 1
 RECHUNKED_EXTENSIONS = (*WORD_EXTENSIONS, *SHEET_EXTENSIONS, *LEGACY_OFFICE_EXTENSIONS)
 _LIBRARY_SCHEMA = (
@@ -69,6 +72,7 @@ _LIBRARY_SCHEMA = (
     )""",
     "CREATE INDEX chunks_section ON chunks(section_id)",
 )
+_IMAGE_CLAUSE = "f.extension IN (" + ",".join(repr(x) for x in sorted(IMAGE_EXTENSIONS)) + ")"
 _FILES = "FROM files f LEFT JOIN sources src ON src.id = f.source_id"
 _ORGANIZATION_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS file_tags (
@@ -271,45 +275,6 @@ class Passage:
         return self.section_text[self.start : self.end]
 
 
-@dataclass(frozen=True, slots=True)
-class SearchScope:
-    extension: str | None = None
-    source: str | None = None
-    file_ids: tuple[int, ...] | None = None
-    content_only: bool = False
-    source_id: int | None = None
-    extensions: tuple[str, ...] = ()
-
-    def clause(self, *, catalog: bool = False) -> tuple[str, list[str | int]]:
-        if catalog:
-            conditions = ["f.status != 'missing'"]
-        elif self.content_only:
-            conditions = ["f.status = 'ready'"]
-        else:
-            conditions = ["f.status IN ('ready', 'cataloged')"]
-        parameters: list[str | int] = []
-        if self.extension is not None:
-            conditions.append("f.extension = ?")
-            parameters.append(self.extension)
-        if self.extensions:
-            conditions.append(f"f.extension IN ({','.join('?' for _ in self.extensions)})")
-            parameters.extend(self.extensions)
-        if self.source == "managed":
-            conditions.append("f.source_id IS NULL")
-        elif self.source == "linked":
-            conditions.append("f.source_id IS NOT NULL")
-        if self.source_id is not None:
-            conditions.append("f.source_id = ?")
-            parameters.append(self.source_id)
-        if self.file_ids is not None:
-            if self.file_ids:
-                conditions.append(f"f.id IN ({','.join('?' for _ in self.file_ids)})")
-                parameters.extend(self.file_ids)
-            else:
-                conditions.append("0")
-        return " AND ".join(conditions), parameters
-
-
 @dataclass(slots=True)
 class _VectorChanges:
     deleted: bool = False
@@ -451,13 +416,27 @@ class LocalStore:
                     connection.execute(
                         "ALTER TABLE files ADD COLUMN ocr_pending_pages TEXT NOT NULL DEFAULT ''"
                     )
+            connection.execute("""CREATE TABLE IF NOT EXISTS visual_vectors (
+                file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+                version INTEGER NOT NULL, fingerprint TEXT NOT NULL, vector BLOB)""")
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS files_task_order ON files(status,name COLLATE NOCASE,id)"
+            )
             if schema_version < SCHEMA_VERSION:
                 connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             if not any(
                 row[1] == "identity" for row in connection.execute("PRAGMA table_info(files)")
             ):
                 connection.execute("ALTER TABLE files ADD COLUMN identity TEXT")
+            image_clause = _IMAGE_CLAUSE.removeprefix("f.")
+            connection.execute(
+                f"CREATE INDEX IF NOT EXISTS files_for_clip ON files(id) WHERE {image_clause} "
+                "AND sha256 IS NOT NULL AND status IN ('ready','cataloged')"
+            )
             connection.execute("CREATE INDEX IF NOT EXISTS files_by_source ON files(source_id, id)")
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS files_partial ON files(id) WHERE status='ready' AND reason!=''"
+            )
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS chunks_pending_embedding ON chunks(id) WHERE vector IS NULL"
             )
@@ -607,27 +586,76 @@ class LocalStore:
     def files(
         self, *, limit: int = -1, offset: int = 0, name: str = "", status: str | None = None
     ) -> list[FileRecord]:
+        if status == "tasks" and not name and limit > 0:
+            records = []
+            with self._session() as db:
+                for code in ("failed", "ocr", "partial", "empty", "pending", "missing"):
+                    clause = (
+                        "f.status='ready' AND f.reason!=''" if code == "partial" else "f.status=?"
+                    )
+                    args = [] if code == "partial" else [code]
+                    rows = db.execute(
+                        f"SELECT f.*,src.path AS source_path {_FILES} WHERE {clause} ORDER BY f.id LIMIT ? OFFSET ?",
+                        (*args, limit - len(records), offset),
+                    ).fetchall()
+                    records.extend(_file(row) for row in rows)
+                    if len(records) == limit:
+                        break
+                    if offset:
+                        offset = max(
+                            0,
+                            offset
+                            - db.execute(
+                                f"SELECT count(*) FROM files f WHERE {clause}", args
+                            ).fetchone()[0],
+                        )
+            return records
         filters, values = [], []
         if name:
             filters.append(
                 "(instr(lower(f.name), lower(?)) > 0 OR instr(lower(f.relative_path), lower(?)) > 0)"
             )
             values.extend((name, name))
-        if status == "tasks":
+        if status in {"missing", "pending", "failed", "ocr", "empty"}:
+            filters.append("f.status=?")
+            values.append(status)
+        elif status == "partial":
+            filters.append("f.status='ready' AND f.reason!=''")
+        elif status == "tasks":
             filters.append(
                 "(f.status IN ('failed', 'ocr', 'empty', 'pending', 'missing') "
                 "OR (f.status = 'ready' AND f.reason != ''))"
             )
         elif status == "searchable":
             filters.append("f.status NOT IN ('missing', 'failed')")
+        order = "f.name COLLATE NOCASE, f.id"
+        if status == "tasks":
+            order = "CASE f.status WHEN 'failed' THEN 0 WHEN 'ocr' THEN 1 WHEN 'ready' THEN 2 WHEN 'empty' THEN 3 WHEN 'pending' THEN 4 ELSE 5 END, f.id"
         where = f"WHERE {' AND '.join(filters)}" if filters else ""
         with self._session() as connection:
             rows = connection.execute(
                 f"SELECT f.*, src.path AS source_path {_FILES} {where} "
-                "ORDER BY f.name COLLATE NOCASE, f.id LIMIT ? OFFSET ?",
+                f"ORDER BY {order} LIMIT ? OFFSET ?",
                 (*values, limit, offset),
             )
             return [_file(row) for row in rows]
+
+    def space_usage(self):
+        with self._session() as db:
+            sizes = db.execute("""SELECT extension,sum(size),count(*) FROM files
+                 WHERE status!='missing' AND size IS NOT NULL GROUP BY extension ORDER BY sum(size) DESC""").fetchall()
+            duplicates = db.execute("""SELECT coalesce(sum(extra),0) FROM (
+                    SELECT sum(size)-max(size) AS extra FROM files WHERE sha256 IS NOT NULL AND status!='missing'
+                    GROUP BY sha256 HAVING count(*)>1)""").fetchone()[0]
+            return sizes, duplicates
+
+    def task_counts(self) -> dict[str, int]:
+        with self._session() as db:
+            counts = dict(db.execute("SELECT status,count(*) FROM files GROUP BY status"))
+            counts["vectors_pending"] = db.execute(
+                "SELECT count(*) FROM chunks INDEXED BY chunks_pending_embedding WHERE vector IS NULL"
+            ).fetchone()[0]
+            return counts
 
     def counts(self) -> tuple[int, int]:
         with self._session() as connection:
@@ -644,11 +672,14 @@ class LocalStore:
             )
             return {row["path_key"]: _file(row) for row in rows}
 
-    def source_batch(self, source_id: int, after: int) -> list[FileRecord]:
+    def source_batch(
+        self, source_id: int, after: int, *, images: bool | None = None
+    ) -> list[FileRecord]:
+        lane = "" if images is None else (" AND " + ("" if images else "NOT ") + _IMAGE_CLAUSE)
         with self._session() as connection:
             rows = connection.execute(
                 f"SELECT f.*, src.path AS source_path {_FILES} "
-                "WHERE f.source_id = ? AND f.id > ? AND f.status != 'missing' ORDER BY f.id LIMIT 64",
+                f"WHERE f.source_id = ? AND f.id > ? AND f.status != 'missing'{lane} ORDER BY f.id LIMIT 64",
                 (source_id, after),
             )
             return [_file(row) for row in rows]
@@ -782,7 +813,10 @@ class LocalStore:
         new_path: tuple[Path, str] | None = None,
         fingerprint: tuple[int, int, int, str] | None = None,
     ) -> None:
-        with self._session(catalog_change=new_path is not None) as connection:
+        changes = _VectorChanges()
+        with self._session(
+            catalog_change=new_path is not None, vector_changes=changes
+        ) as connection:
             updated = connection.execute(
                 """UPDATE organization_moves SET state = ?, reason = ?
                 WHERE plan_id = ? AND position = ? AND state = ?""",
@@ -793,13 +827,14 @@ class LocalStore:
             if new_path is not None and fingerprint is not None:
                 relative, key = new_path
                 updated = connection.execute(
-                    """UPDATE files SET relative_path = ?, path_key = ?, size = ?,
+                    """UPDATE files SET relative_path = ?, path_key = ?,name=?, size = ?,
                         modified_ns = ?, changed_ns = ?, identity = ?
                     WHERE id = ? AND source_id IS NULL AND relative_path = ?
                         AND version = ? AND (sha256 = ? OR sha256 IS NULL)""",
                     (
                         str(relative),
                         key,
+                        relative.name,
                         *fingerprint,
                         item.file_id,
                         item.origin if state == "moved" else item.destination,
@@ -809,6 +844,29 @@ class LocalStore:
                 )
                 if updated.rowcount != 1:
                     raise RuntimeError("Managed file changed during organization")
+                if Path(item.origin).name != Path(item.destination).name:
+                    # The v2 embedding may include the filename. Keep chunk ids and invalidate
+                    # stale filename vectors together with the catalog rename.
+                    changes.deleted = True
+                    connection.execute(
+                        """UPDATE chunks SET name_terms=?,vector=NULL,model_fingerprint=NULL
+                        WHERE section_id IN (SELECT id FROM sections WHERE file_id=?)""",
+                        (" ".join(keyword_terms(relative.name)), item.file_id),
+                    )
+                    if self.fts5_available:
+                        connection.execute(
+                            "UPDATE file_catalog SET name_terms=? WHERE rowid=?",
+                            (catalog_terms(relative.name), item.file_id),
+                        )
+                        connection.execute(
+                            """UPDATE chunk_fts SET name_terms=? WHERE rowid IN (
+                           SELECT c.id FROM sections s JOIN chunks c ON c.section_id=s.id WHERE s.file_id=?)""",
+                            (" ".join(keyword_terms(relative.name)), item.file_id),
+                        )
+                    else:
+                        connection.execute(
+                            "INSERT OR IGNORE INTO preferences VALUES ('fts5_dirty','1')"
+                        )
 
     def files_by_id(self, file_ids: set[int]) -> dict[int, FileRecord]:
         ids = list(file_ids)
@@ -878,6 +936,14 @@ class LocalStore:
                 str(import_from) if import_from is not None else None,
             ),
         )
+        if not inserted.rowcount and source_id is not None:
+            # A watcher may have been offline when a removed path reappeared.
+            # Keep the identity in the library, but never reuse its previous passages.
+            connection.execute(
+                "UPDATE files SET status='pending', reason='', ocr_pending_pages='' "
+                "WHERE source_id=? AND path_key=? AND status='missing'",
+                (source_id, key),
+            )
         if inserted.rowcount and self.fts5_available:
             connection.execute(
                 "INSERT INTO file_catalog(rowid, name_terms, path_terms) VALUES (?, ?, ?)",
@@ -1066,6 +1132,7 @@ class LocalStore:
         )
 
     def _clear_content_index(self, connection: sqlite3.Connection, file_id: int) -> bool:
+        connection.execute("DELETE FROM visual_vectors WHERE file_id=?", (file_id,))
         had_vectors = self._has_vectors(connection, "?", (file_id,))
         if self.fts5_available:
             connection.execute(
@@ -1116,10 +1183,14 @@ class LocalStore:
         budget: int = 6000,
         *,
         terms: tuple[str, ...] = (),
+        phrase: str = "",
     ) -> list[tuple[int, int]]:
         if not self.fts5_available or not query:
             return []
         clause, parameters = scope.clause()
+        if phrase:
+            clause += " AND instr(substr(s.text,c.start+1,c.end-c.start),?)>0"
+            parameters.append(phrase)
         ranked = f"""SELECT f.id AS file_id, c.id AS chunk_id, bm25(chunk_fts, 3.0, 1.0) AS score
             {_PASSAGES} JOIN chunk_fts ON chunk_fts.rowid = c.id
             WHERE chunk_fts MATCH ? AND {clause} ORDER BY score, c.id LIMIT ?"""
@@ -1181,22 +1252,118 @@ class LocalStore:
                 raise
             return [row[0] for row in rows]
 
-    def filename_ranks(self, query: str, scope: SearchScope, limit: int) -> list[int]:
+    def filename_ranks(
+        self, query: str, scope: SearchScope, limit: int, sort: int = 0
+    ) -> list[int]:
         clause, parameters = scope.clause(catalog=True)
+        if sort == 1:
+            order = "f.name COLLATE NOCASE, f.id"
+        elif sort == 2:
+            order = "f.modified_ns DESC, f.id"
+        else:
+            order = "(f.name = ? COLLATE NOCASE) DESC, (instr(lower(f.name),lower(?))=1) DESC, length(f.name), f.id"
         with self._session() as connection:
             return [
                 row[0]
                 for row in connection.execute(
                     f"""SELECT f.id FROM files f WHERE {clause} AND (
-                    instr(lower(f.name), lower(?)) > 0 OR instr(lower(f.relative_path), lower(?)) > 0
-                ) ORDER BY (f.name = ? COLLATE NOCASE) DESC,
-                    (instr(lower(f.name), lower(?)) = 1) DESC, length(f.name), f.id LIMIT ?""",
-                    (*parameters, query, query.replace("/", "\\"), query, query, limit),
+                instr(lower(f.name), lower(?)) > 0 OR instr(lower(f.relative_path), lower(?)) > 0
+                ) ORDER BY {order} LIMIT ?""",
+                    (
+                        *parameters,
+                        query,
+                        query.replace("/", chr(92)),
+                        *(() if sort in (1, 2) else (query, query)),
+                        limit,
+                    ),
                 )
             ]
 
+    def matching_chunks(self, scope: SearchScope, query: str, limit: int) -> list[int]:
+        """Find literal occurrences in the body of one file, in reading order."""
+        if not scope.file_ids or len(scope.file_ids) != 1:
+            return []
+        clause, params = scope.clause()
+        with self._session() as db:
+            return [
+                row[0]
+                for row in db.execute(
+                    f"""SELECT c.id FROM files f
+                    CROSS JOIN sections s INDEXED BY sections_file ON s.file_id=f.id
+                    CROSS JOIN chunks c INDEXED BY chunks_section ON c.section_id=s.id
+                    WHERE {clause} AND f.status='ready'
+                    AND instr(lower(substr(s.text, c.start+1, c.end-c.start)),lower(?))>0
+                    ORDER BY s.id,c.id LIMIT ?""",
+                    [*params, query, limit],
+                )
+            ]
+
+    def sample_passages(self, scope: SearchScope, limit: int = 8) -> list[Passage]:
+        """Evenly sample the selected documents and interleave their excerpts."""
+        if not scope.file_ids or len(scope.file_ids) > limit:
+            return []
+        clause, params = scope.clause()
+        groups = {}
+        with self._session() as db:
+            for fid, cid in db.execute(
+                f"""SELECT f.id,c.id FROM files f
+                CROSS JOIN sections s INDEXED BY sections_file ON s.file_id=f.id
+                CROSS JOIN chunks c INDEXED BY chunks_section ON c.section_id=s.id
+                WHERE {clause} AND f.status='ready' ORDER BY f.id,c.id""",
+                params,
+            ):
+                groups.setdefault(fid, []).append(cid)
+        if not groups:
+            return []
+        take = limit // len(groups)
+        items = []
+        for ids in groups.values():
+            n = min(take, len(ids))
+            items.extend(
+                (idx, ids[round(idx * (len(ids) - 1) / max(n - 1, 1))]) for idx in range(n)
+            )
+        ids = [cid for _, cid in sorted(items)]
+        found = self.passages(ids)
+        return [found[cid] for cid in ids if cid in found]
+
+    def scoped_ids(self, scope):
+        clause, args = scope.clause()
+        with self._session() as db:
+            return {r[0] for r in db.execute(f"SELECT f.id FROM files f WHERE {clause}", args)}
+
+    def pending_images(self, fingerprint, after=0):
+        with self._session() as db:
+            rows = db.execute(
+                f"""SELECT f.*,src.path AS source_path {_FILES}
+             LEFT JOIN visual_vectors v ON v.file_id=f.id AND v.version=f.version AND v.fingerprint=?
+             WHERE {_IMAGE_CLAUSE} AND f.sha256 IS NOT NULL AND f.status IN ('ready','cataloged')
+             AND v.file_id IS NULL AND f.id > ? ORDER BY f.id LIMIT 8""",
+                (fingerprint, after),
+            )
+            return [_file(row) for row in rows]
+
+    def save_visual(self, file, fingerprint, blob):
+        with self._session() as db:
+            db.execute(
+                """INSERT OR REPLACE INTO visual_vectors(file_id,version,fingerprint,vector)
+                SELECT id,version,?,? FROM files WHERE id=? AND version=? AND sha256=?""",
+                (fingerprint, blob, file.id, file.version, file.sha256),
+            )
+
+    def visual_batches(self, scope, fingerprint):
+        clause, params = scope.clause()
+        with self._session() as db:
+            rows = db.execute(
+                f"""SELECT f.id,v.vector FROM visual_vectors v JOIN files f
+                ON f.id=v.file_id AND f.version=v.version WHERE {clause} AND v.fingerprint=?
+                AND length(v.vector)=2048""",
+                (*params, fingerprint),
+            )
+            while batch := rows.fetchmany(2048):
+                yield batch
+
     def embedding_inputs(
-        self, fingerprint: str, scope: SearchScope, *, limit: int = 16
+        self, fingerprint: str, scope: SearchScope, *, limit: int = 16, names: dict | None = None
     ) -> list[tuple[int, str]]:
         clause, parameters = scope.clause()
         with self._session() as connection:
@@ -1221,6 +1388,8 @@ class LocalStore:
                 )
             results: list[tuple[int, str]] = []
             for chunk_id, text, start, end, name, parser_version, heading in pending:
+                if names is not None:
+                    names[chunk_id] = name
                 body = text[start:end]
                 head = heading.strip()[:100]
                 include_name = (
@@ -1237,9 +1406,19 @@ class LocalStore:
                 results.append((chunk_id, f"{prefix}\n{body}" if prefix else body))
             return results
 
-    def set_embeddings(self, fingerprint: str, vectors: list[tuple[bytes, int]]) -> None:
+    def set_embeddings(
+        self, fingerprint: str, vectors: list[tuple[bytes, int]], *, names: dict | None = None
+    ) -> None:
         changes = _VectorChanges(updated=tuple(chunk_id for _, chunk_id in vectors))
         with self._session(vector_changes=changes) as connection:
+            if names is not None:
+                connection.executemany(
+                    """UPDATE chunks SET model_fingerprint=?,vector=? WHERE id=? AND EXISTS (
+                    SELECT 1 FROM sections s JOIN files f ON f.id=s.file_id
+                    WHERE s.id=chunks.section_id AND f.name=?)""",
+                    ((fingerprint, vector, cid, names[cid]) for vector, cid in vectors),
+                )
+                return
             connection.executemany(
                 "UPDATE chunks SET model_fingerprint = ?, vector = ? WHERE id = ?",
                 ((fingerprint, vector, chunk_id) for vector, chunk_id in vectors),
@@ -1286,13 +1465,16 @@ class LocalStore:
     ) -> Iterator[tuple[int, int, bytes]]:
         clause, parameters = scope.clause()
         fingerprints = (fingerprint,) if isinstance(fingerprint, str) else fingerprint
+        source = _core.vector_source(scope.file_ids is not None, chunk_ids is not None)
         fp_placeholders = ",".join("?" for _ in fingerprints)
+        if chunk_ids == []:
+            return
         if chunk_ids is not None:
             clause += " AND c.id IN (SELECT value FROM json_each(?))"
             parameters.append(json.dumps(chunk_ids))
         with self._session() as connection:
             rows = connection.execute(
-                f"""SELECT f.id, c.id, c.vector {_PASSAGES}
+                f"""SELECT f.id, c.id, c.vector {source}
                 WHERE c.model_fingerprint IN ({fp_placeholders}) AND c.vector IS NOT NULL
                   AND {clause} ORDER BY c.id""",
                 (*fingerprints, *parameters),

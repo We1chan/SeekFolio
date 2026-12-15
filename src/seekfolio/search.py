@@ -1,17 +1,19 @@
 """Rank files using BM25, cosine similarity, or score-aware reciprocal rank fusion."""
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Literal
 
+from seekfolio import _core
 from seekfolio.embeddings import HYBRID_MIN_COSINE, MIN_COSINE, ModelError, SemanticIndex
 from seekfolio.library import Library, _continue
+from seekfolio.neural import Encoder
 from seekfolio.storage import FileRecord, Passage, SearchScope
 from seekfolio.text_index import catalog_terms, highlight_terms, significant_terms
 
-SearchMode = Literal["keyword", "semantic", "hybrid", "filename"]
+SearchMode = Literal["keyword", "semantic", "hybrid", "filename", "visual"]
 MAX_QUERY_CHARS = 1_500
-_RRF_K = 50
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,71 +28,21 @@ class SearchResult:
     hits: tuple[SearchHit, ...]
     mode: SearchMode
     notice: str = ""
-
-
-type ContentKey = str | int
-type Ranking = dict[ContentKey, tuple[int, list[int]]]
+    has_more: bool = False
+    within_file: bool = False
 
 
 def _content_hash(file: FileRecord) -> str | None:
     return file.sha256 if file.size else None
 
 
-def _fuse(
-    keyword: Ranking,
-    semantic: Ranking,
-    *,
-    semantic_scores: dict[ContentKey, float] | None = None,
-    strict_keyword: bool = True,
-) -> dict[ContentKey, tuple[float, int, list[int]]]:
-    scores: dict[ContentKey, float] = {}
-    passages: Ranking = {}
-    kw_weight = 1.0 if strict_keyword else 0.78
-    for rank, (key, (file_id, chunk_ids)) in enumerate(keyword.items(), 1):
-        scores[key] = scores.get(key, 0.0) + kw_weight / (_RRF_K + rank)
-        passages[key] = (file_id, list(chunk_ids))
-    for rank, (key, (file_id, chunk_ids)) in enumerate(semantic.items(), 1):
-        cosine = (semantic_scores or {}).get(key, MIN_COSINE)
-        strength = 0.65 + 0.70 * max(0.0, min(1.0, (cosine - 0.48) / 0.32))
-        scores[key] = scores.get(key, 0.0) + strength / (_RRF_K + rank)
-        representative, current = passages.setdefault(key, (file_id, []))
-        if representative == file_id:
-            current.extend(chunk_ids)
-        elif not current and chunk_ids:
-            passages[key] = file_id, list(chunk_ids)
-    return {
-        key: (scores[key], passages[key][0], passages[key][1])
-        for key in sorted(scores, key=lambda key: (-scores[key], passages[key][0]))
-    }
-
-
-def _lexical_boost(
-    query: str,
-    atomic_terms: tuple[str, ...],
-    file: FileRecord,
-    passages: tuple[Passage, ...],
-) -> tuple[float, float]:
-    folded_query = query.casefold()
-    name_folded = file.name.casefold()
-    body_folded = "\n".join(passage.text for passage in passages).casefold()
-    combined = f"{name_folded}\n{body_folded}"
-    meaningful = tuple(term for term in atomic_terms if len(term) >= 2)
-    coverage = (
-        sum(1 for term in meaningful if term in combined) / len(meaningful) if meaningful else 0.0
-    )
-    boost = 0.0022 * coverage
-    if len(folded_query) >= 2:
-        if folded_query in name_folded:
-            boost += 0.003
-        elif folded_query in body_folded:
-            boost += 0.0018
-    return boost, coverage
-
-
 class Search:
     def __init__(self, library: Library) -> None:
         self.library = library
         self.store = library.store
+        self.use_reranker = False
+        self.visual = Encoder(library.paths.model.parent, "clip")
+        self.reranker = Encoder(library.paths.model.parent, "reranker")
         self.semantic = SemanticIndex(library.paths.model, self.store)
 
     def _count_copies(self, hits: list[SearchHit], scope: SearchScope) -> tuple[SearchHit, ...]:
@@ -100,6 +52,16 @@ class Search:
             replace(hit, copies=counts.get(_content_hash(hit.file) or "", 1)) for hit in hits
         )
 
+    def find_in_file(self, query: str, scope: SearchScope, limit: int, cancelled=_continue):
+        ids = self.store.matching_chunks(scope, query[:MAX_QUERY_CHARS], limit)
+        passages = self.store.passages(ids)
+        found = [passages[cid] for cid in ids if cid in passages]
+        if not found or cancelled() or not self.library.content_current(found[0].file):
+            return SearchResult((), "keyword", within_file=True)
+        return SearchResult(
+            tuple(SearchHit(p.file, (p,)) for p in found), "keyword", within_file=True
+        )
+
     def find(
         self,
         query: str,
@@ -107,18 +69,33 @@ class Search:
         scope: SearchScope = SearchScope(),
         *,
         limit: int = 30,
+        sort: int = 0,
         passages_per_file: int = 1,
         wait_for_vectors: bool = True,
         cancelled: Callable[[], bool] = _continue,
     ) -> SearchResult:
         query = query.strip()[:MAX_QUERY_CHARS]
-        if not query or cancelled():
+        if not query or limit <= 0 or cancelled():
             return SearchResult((), mode)
+        if mode == "visual" and not scope.content_only:
+            if not self.visual.installed():
+                return SearchResult((), mode, "请先安装中文 CLIP 图文模型。")
+            try:
+                matches = self.visual.query_images(self.library, query, scope, limit, cancelled)
+                return SearchResult(
+                    tuple(SearchHit(file, ()) for file in matches),
+                    mode,
+                    "按画面相似度推荐，图片索引由后台补建。",
+                )
+            except ModelError as exc:
+                return SearchResult((), mode, str(exc))
         if mode == "filename":
-            ids = self.store.filename_ranks(query, scope, max(120, limit * 4))
+            ids = self.store.filename_ranks(query, scope, max(120, limit * 4), sort)
             records = self.store.files_by_id(set(ids))
             hits = []
             for file_id in ids:
+                if cancelled():
+                    return SearchResult((), mode)
                 file = records.get(file_id)
                 if file is not None and self.library.catalog_current(file):
                     hits.append(SearchHit(file, ()))
@@ -149,6 +126,18 @@ class Search:
         if mode != "semantic":
             terms = significant_terms(query)
             keyword_rows = self.store.keyword_ranks(" AND ".join(terms), scope)
+            # Jieba can join a character to the preceding word in a longer sentence.
+            # Anchor on the other tokens, then require the literal phrase inside this chunk.
+            if (
+                not keyword_rows
+                and len(terms) >= 2
+                and re.fullmatch(r"[\u3400-\u9fff]{3,32}", query)
+            ):
+                anchors = [t for t in terms if len(bytes.fromhex(t[1:]).decode()) >= 2]
+                if anchors and len(anchors) < len(terms):
+                    keyword_rows = self.store.keyword_ranks(
+                        " AND ".join(anchors), scope, phrase=query
+                    )
             if not keyword_rows and len(terms) >= 3:
                 strict_keyword = False
                 keyword_rows = self.store.keyword_ranks(" OR ".join(terms), scope, terms=terms)
@@ -158,115 +147,99 @@ class Search:
             terms = catalog_terms(query).split()[:24]
             catalog_ids = self.store.catalog_ranks(" AND ".join(terms), scope)
 
+        if cancelled():
+            return SearchResult((), mode)
         file_ids = {file_id for file_id, _ in keyword_rows}
         file_ids.update(file_id for file_id, _, _ in semantic_rows)
         file_ids.update(catalog_ids)
         file_ids.update(image_ids)
         files = self.store.files_by_id(file_ids)
         current: dict[int, bool] = {}
-        rank_limit = max(150, limit * 4)
+        rank_limit = len(files) if sort else max(150, limit * 4)
 
-        def group(rows: list[tuple[int, int]]) -> Ranking:
-            results: Ranking = {}
-            for file_id, chunk_id in rows:
+        def stream(rows, *, catalog=False):
+            keys = set()
+            for file_id, chunk_id, cosine in rows:
                 if cancelled():
-                    break
+                    return
                 file = files.get(file_id)
                 if file is None:
                     continue
-                key = _content_hash(file) or file_id
-                if len(results) >= rank_limit and key not in results:
+                key = _content_hash(file) or str(file_id)
+                if len(keys) >= rank_limit and key not in keys:
                     continue
-                if file_id not in current:
-                    current[file_id] = self.library.metadata_current(file)
-                if current[file_id]:
-                    representative, passages = results.setdefault(key, (file_id, []))
-                    if file_id == representative and len(passages) < passages_per_file:
-                        passages.append(chunk_id)
-            return results
+                if catalog:
+                    if not self.library.catalog_current(file):
+                        continue
+                else:
+                    if file_id not in current:
+                        current[file_id] = self.library.metadata_current(file)
+                    if not current[file_id]:
+                        continue
+                keys.add(key)
+                yield key, file_id, chunk_id, cosine
 
-        keyword = group(keyword_rows)
-        semantic_scores: dict[ContentKey, float] = {}
-        semantic_pairs: list[tuple[int, int]] = []
-        for file_id, chunk_id, cosine in semantic_rows:
-            file = files.get(file_id)
-            if file is None:
-                continue
-            key = _content_hash(file) or file_id
-            if cosine > semantic_scores.get(key, -1.0):
-                semantic_scores[key] = cosine
-            semantic_pairs.append((file_id, chunk_id))
-        semantic = group(semantic_pairs)
-
-        catalog: Ranking = {}
-        for file_id in catalog_ids:
-            file = files.get(file_id)
-            if file is not None and self.library.catalog_current(file):
-                key = _content_hash(file) or file_id
-                catalog.setdefault(key, keyword.get(key, (file_id, [])))
-        keyword = {**catalog, **keyword}
-        for file_id in image_ids:
-            file = files.get(file_id)
-            if file is not None and self.library.metadata_current(file):
-                key = _content_hash(file) or file_id
-                if key not in keyword:
-                    catalog[key] = keyword[key] = (file_id, [])
-
-        if mode == "hybrid":
-            fused = _fuse(
-                keyword,
-                semantic,
-                semantic_scores=semantic_scores,
-                strict_keyword=strict_keyword,
-            )
-            rerank_pool = list(fused.items())[: max(48, limit * 2)]
-            pool_chunk_ids = [
-                chunk_id
-                for _, (_, _, chunk_ids) in rerank_pool
-                for chunk_id in dict.fromkeys(chunk_ids[:passages_per_file])
-            ]
-            passages_map = self.store.passages(pool_chunk_ids)
-            raw_terms = tuple(
-                term.casefold()
-                for term in highlight_terms(query, segment=True)
-                if term.casefold() != query.casefold() or " " not in query
-            )[:16]
-            reranked: list[tuple[float, int, ContentKey, tuple[Passage, ...]]] = []
-            for key, (base_score, file_id, chunk_ids) in rerank_pool:
-                unique_chunks = list(dict.fromkeys(chunk_ids))[:passages_per_file]
-                found = tuple(
-                    passages_map[chunk_id] for chunk_id in unique_chunks if chunk_id in passages_map
-                )
-                if not found and key not in catalog:
-                    continue
-                boost, coverage = _lexical_boost(query, raw_terms, files[file_id], found)
-                # Reject borderline semantic-only candidates lacking lexical evidence.
-                if (
-                    key not in keyword
-                    and semantic_scores.get(key, 0.0) < MIN_COSINE
-                    and coverage < 0.34
-                ):
-                    continue
-                reranked.append((base_score + boost, file_id, key, found))
-            reranked.sort(key=lambda item: (-item[0], item[1]))
-            hits = [SearchHit(files[file_id], found) for _, file_id, _, found in reranked[:limit]]
-        else:
-            ranked = keyword if mode == "keyword" else semantic
-            selected = [
-                (key, (file_id, list(dict.fromkeys(chunk_ids))[:passages_per_file]))
-                for key, (file_id, chunk_ids) in list(ranked.items())[:limit]
-            ]
+        lexical = list(stream(((i, 0, 0.0) for i in catalog_ids), catalog=True))
+        lexical.extend(stream((i, c, 0.0) for i, c in keyword_rows))
+        lexical.extend(stream((i, 0, 0.0) for i in image_ids))
+        fused = _core.fuse(
+            lexical, list(stream(semantic_rows)), strict_keyword, passages_per_file, MIN_COSINE
+        )
+        if sort == 1:
+            fused.sort(key=lambda r: (files[r[0]].name.casefold(), r[0]))
+        elif sort == 2:
+            fused.sort(key=lambda r: (-(files[r[0]].modified_ns or 0), r[0]))
+        pool = max(48, limit * 2) if mode == "hybrid" else limit
+        hits = []
+        for start in range(0, len(fused), pool):
+            if cancelled():
+                return SearchResult((), mode)
+            group = fused[start : start + pool]
             passages_map = self.store.passages(
-                [chunk_id for _, (_, chunk_ids) in selected for chunk_id in chunk_ids]
+                [chunk for _, chunks, *_ in group for chunk in chunks]
             )
-            hits = []
-            for key, (file_id, chunk_ids) in selected:
+            candidates = {}
+            scores = []
+            for file_id, chunks, score, catalog, borderline in group:
                 found = tuple(
-                    passages_map[chunk_id] for chunk_id in chunk_ids if chunk_id in passages_map
+                    passages_map[c]
+                    for c in chunks
+                    if c in passages_map and passages_map[c].file.id == file_id
                 )
-                if found or key in catalog:
-                    hits.append(SearchHit(files[file_id], found))
-
+                if not found and not catalog:
+                    continue
+                candidates[file_id] = SearchHit(files[file_id], found)
+                if mode == "hybrid":
+                    scores.append(
+                        (
+                            file_id,
+                            score,
+                            borderline,
+                            files[file_id].name.casefold(),
+                            "\n".join(p.text for p in found).casefold(),
+                        )
+                    )
+            if mode == "hybrid":
+                terms = [
+                    term.casefold()
+                    for term in highlight_terms(query, segment=True)
+                    if term.casefold() != query.casefold() or " " not in query
+                ][:16]
+                order = _core.rerank(query.casefold(), terms, scores)
+                if sort:
+                    accepted = set(order)
+                    order = [fid for fid in candidates if fid in accepted]
+                hits.extend(candidates[fid] for fid in order)
+            else:
+                hits.extend(candidates.values())
+            if len(hits) >= limit:
+                break
+        if mode == "hybrid" and not sort and self.use_reranker and self.reranker.installed():
+            try:
+                hits = self.reranker.rerank(query, hits, cancelled)
+            except ModelError as exc:
+                notice += str(exc) + "已使用原混合排序。"
+        hits = hits[:limit]
         if not all(current.values()):
             notice += "部分文件已变更或无法访问，请刷新索引。"
         return SearchResult(self._count_copies(hits, scope), mode, notice)

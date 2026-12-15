@@ -3,8 +3,9 @@
 import html
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+from time import monotonic
 
 from PySide6.QtCore import QPointF, QRectF, QSignalBlocker, QSize, Qt, QUrl, Signal
 from PySide6.QtGui import (
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFormLayout,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -33,7 +35,9 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMenu,
+    QProgressBar,
     QPushButton,
+    QSpinBox,
     QSplitter,
     QStyle,
     QStyledItemDelegate,
@@ -72,6 +76,7 @@ MODE = {
     "keyword": "关键词检索",
     "semantic": "语义检索",
     "filename": "文件名与路径",
+    "visual": "以文搜图",
 }
 PAGE_SIZE = 200
 
@@ -253,7 +258,7 @@ class LibraryPage(QWidget):
                 if selected is not None and file.id == selected.id:
                     self.files.setCurrentItem(item)
         total, indexed = counts
-        summary = f"共 {total:,} 个文件 · {indexed:,} 个已处理"
+        summary = f"共 {total:,} 条记录 · {indexed:,} 个已处理"
         if visible:
             summary += f" · 显示第 {offset + 1:,}–{offset + len(visible):,} 个"
         elif self.filter.text().strip():
@@ -479,9 +484,22 @@ class SearchPage(QWidget):
         header = QFrame()
         header.setObjectName("SearchHeader")
         header_layout = QVBoxLayout(header)
-        header_layout.setContentsMargins(28, 22, 24, 16)
+        header_layout.setContentsMargins(28, 34, 24, 16)
         header_layout.setSpacing(10)
-        header_layout.addWidget(label("智能检索", "PageTitle"))
+        title_row = QHBoxLayout()
+        title_row.addWidget(label("智能检索", "PageTitle"))
+        title_row.addStretch()
+        self.recent = button("历史与收藏", "SearchHistory")
+        self.recent_menu = QMenu(self.recent)
+        self.recent.setMenu(self.recent_menu)
+        title_row.addWidget(self.recent)
+        self.study = button("资料助手", "StudyTools")
+        self.study_menu = QMenu(self.study)
+        self.study.setMenu(self.study_menu)
+        title_row.addWidget(self.study)
+        header_layout.addLayout(title_row)
+        self.extra = {}
+        self.shown_limit = 30
 
         self.query = QLineEdit()
         self.query.setObjectName("SearchQuery")
@@ -517,6 +535,9 @@ class SearchPage(QWidget):
         actions.setSpacing(10)
         actions.addWidget(field, 1)
         actions.addWidget(self.find_button)
+        self.cancel = button("取消", "CancelSearch")
+        self.cancel.hide()
+        actions.addWidget(self.cancel)
 
         header_layout.addLayout(actions)
 
@@ -562,6 +583,7 @@ class SearchPage(QWidget):
             modes.addButton(choice, index)
             filters.addWidget(choice)
         modes.idClicked.connect(self.mode.setCurrentIndex)
+        menu.addAction("以文搜图 · 中文 CLIP", lambda: self.mode.setCurrentIndex(4))
         filename = menu.addAction("文件名与路径")
         filename.setCheckable(True)
         filename.triggered.connect(lambda: self.mode.setCurrentIndex(3))
@@ -572,6 +594,7 @@ class SearchPage(QWidget):
                 mode.setChecked(modes.id(mode) == index)
             modes.setExclusive(True)
             filename.setChecked(index == 3)
+            mode_menu.setText("以文搜图" if index == 4 else "检索模式")
 
         self.mode.currentIndexChanged.connect(sync_mode)
         filters.addStretch()
@@ -595,6 +618,9 @@ class SearchPage(QWidget):
         advanced_row.setSpacing(8)
         for widget in (self.file_type, self.source, self.scope_button):
             advanced_row.addWidget(widget)
+        self.more_filters = button("日期、大小和标签", "MoreFilters")
+        self.more_filters.clicked.connect(self.edit_filters)
+        advanced_row.addWidget(self.more_filters)
         advanced_row.addStretch()
         options.toggled.connect(advanced.setVisible)
         advanced.hide()
@@ -670,6 +696,9 @@ class SearchPage(QWidget):
         self.results.setUniformItemSizes(True)
         self.results.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         layout.addWidget(self.results, 1)
+        self.more = button("加载更多", "MoreResults")
+        self.more.hide()
+        layout.addWidget(self.more)
         self.locate_action = QAction("定位选中文件", self.results)
         self.results.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.results.customContextMenuRequested.connect(self._result_menu)
@@ -709,7 +738,48 @@ class SearchPage(QWidget):
             file_ids=self.file_ids,
             source_id=source if isinstance(source, int) else None,
             extensions=tuple(self.file_type.currentData() or ()),
+            **self.extra,
         )
+
+    def edit_filters(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("日期、大小和标签")
+        form = QFormLayout(dialog)
+        tag = QLineEdit(self.extra.get("tag", ""))
+        tag.setMaxLength(32)
+        tag.setPlaceholderText("精确匹配一个手工标签")
+        form.addRow("标签", tag)
+        inputs = {}
+        for key, title in (("min_size", "最小大小"), ("max_size", "最大大小")):
+            value = QSpinBox()
+            value.setRange(0, 2_000_000_000)
+            value.setSpecialValueText("不限")
+            value.setSuffix(" KiB")
+            value.setValue(self.extra.get(key, 0) // 1024)
+            inputs[key] = value
+            form.addRow(title, value)
+        recent = QComboBox()
+        for days in (0, 1, 7, 30, 90, 365):
+            recent.addItem(f"最近 {days} 天" if days else "不限", days)
+        recent.setCurrentIndex(getattr(self, "_days_index", 0))
+        form.addRow("修改时间", recent)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.extra = {k: v.value() * 1024 for k, v in inputs.items() if v.value()}
+        if tag.text().strip():
+            self.extra["tag"] = tag.text().strip()
+        self._days_index = recent.currentIndex()
+        if days := recent.currentData():
+            self.extra["modified_after"] = int(
+                (datetime.now() - timedelta(days=days)).timestamp() * 1e9
+            )
+        self._on_scope_changed()
 
     def choose_scope(self, store: LocalStore) -> None:
         dialog = QDialog(self)
@@ -779,6 +849,8 @@ class SearchPage(QWidget):
             self.scope_changed.emit()
 
     def clear_scope(self) -> None:
+        self.extra = {}
+        self._days_index = 0
         with QSignalBlocker(self.file_type), QSignalBlocker(self.source):
             self.file_type.setCurrentIndex(0)
             self.source.setCurrentIndex(0)
@@ -791,6 +863,14 @@ class SearchPage(QWidget):
 
     def update_scope_banner(self) -> None:
         parts = []
+        if tag := self.extra.get("tag"):
+            parts.append(f"标签：{tag}")
+        if value := self.extra.get("min_size"):
+            parts.append(f"≥ {value // 1024} KiB")
+        if value := self.extra.get("max_size"):
+            parts.append(f"≤ {value // 1024} KiB")
+        if value := self.extra.get("modified_after"):
+            parts.append(datetime.fromtimestamp(value / 1e9).strftime("%Y-%m-%d 起"))
         if self.file_ids:
             if len(self.file_ids) == 1 and self._scope_hint:
                 parts.append(f"限定文件：{self._scope_hint}")
@@ -832,7 +912,7 @@ class SearchPage(QWidget):
     def _sort_changed(self, index: int) -> None:
         self.sort.setFixedWidth(136 if index == 2 else 120)
         if self.last_search is not None:
-            self._show_search(self.last_search)
+            self.search_requested.emit(self.last_search.query)
 
     def clear_results(self, *, keep_saved_search: bool = False) -> None:
         if keep_saved_search and self.last_search is not None:
@@ -840,6 +920,7 @@ class SearchPage(QWidget):
         elif not keep_saved_search:
             self._saved_search = None
         self.last_search = None
+        self.more.hide()
         self.sort.hide()
         self.back_to_search.hide()
         # Removing the current row can select another result and start its preview.
@@ -849,22 +930,31 @@ class SearchPage(QWidget):
         self.answer.hide()
         self.note.clear()
 
-    def show_search(self, result: SearchResult, query: str, scope: SearchScope) -> None:
-        self._show_search(_SearchView(result, query, scope))
+    def show_search(
+        self, result: SearchResult, query: str, scope: SearchScope, *, selected=0
+    ) -> None:
+        self._show_search(_SearchView(result, query, scope), selected)
 
-    def _show_search(self, view: _SearchView) -> None:
+    def _show_search(self, view: _SearchView, selected=0) -> None:
         self.clear_results()
         self.last_search = view
         result = view.result
         self.result_delegate.set_query(view.query, segment=result.mode != "filename")
-        self.sort.setVisible(bool(result.hits))
+        self.sort.setVisible(
+            bool(result.hits) and not result.within_file and result.mode != "visual"
+        )
         summary = f"找到 {len(result.hits)} 个相关文件" if result.hits else "未找到匹配文件。"
+        self.more.setVisible(result.has_more)
+        if result.has_more:
+            summary = f"已显示前 {len(result.hits)} 个文件"
+        if result.within_file:
+            summary = (
+                f"已显示 {len(result.hits)} 处匹配的原文片段"
+                if result.hits
+                else "正文中未找到匹配片段。"
+            )
         self.note.setText(" ".join(filter(None, (summary, result.notice))))
         hits = result.hits
-        if self.sort.currentIndex() == 1:
-            hits = sorted(hits, key=lambda hit: hit.file.name.casefold())
-        elif self.sort.currentIndex() == 2:
-            hits = sorted(hits, key=lambda hit: hit.file.modified_ns or 0, reverse=True)
         for hit in hits:
             copies = f" · 共 {hit.copies} 份相同内容" if hit.copies > 1 else ""
             if hit.passages:
@@ -884,7 +974,7 @@ class SearchPage(QWidget):
                 )
 
         if self.results.count():
-            self.results.setCurrentRow(0)
+            self.results.setCurrentRow(max(0, min(selected, len(hits) - 1)))
 
     def show_answer(self, result: Answer) -> None:
         self.clear_results(keep_saved_search=True)
@@ -950,12 +1040,23 @@ class SettingsPage(QWidget):
         self.remote = QCheckBox("允许远程问答")
         self.remote.setObjectName("EnableRemoteQA")
         self.remote.setEnabled(remote is not None)
-        state.addWidget(self.remote)
+        self.local = QCheckBox("本机大模型")
+        self.local.setToolTip("仅连接回环地址，默认使用本机 Ollama 的 qwen3:4b。")
+        if RemoteSettings.local() is None:
+            self.local.setEnabled(False)
+            self.local.setToolTip("本机大模型地址无效，请配置本机回环地址。")
+        self.local.toggled.connect(
+            lambda checked: self.remote.setChecked(False) if checked else None
+        )
+        self.remote.toggled.connect(
+            lambda checked: self.local.setChecked(False) if checked else None
+        )
+        state.addLayout(_actions(self.remote, self.local))
         state.addWidget(
             label(
-                f"启用后向 {remote.host} 发送问题和相关摘录。"
+                f"允许远程问答后向 {remote.host} 发送问题和相关摘录。"
                 if remote
-                else "远程问答未配置。当前仅在本机查找摘录。",
+                else "远程问答未配置。本机大模型需先启动本地服务。",
                 "Hint",
                 wrap=True,
             )
@@ -975,10 +1076,35 @@ class SettingsPage(QWidget):
         self.open_button = button("打开数据目录", "OpenData")
         self.open_button.setProperty("primary", True)
         self.exclusions_button = button("管理排除目录", "ManageExcludedDirectories")
-        state.addLayout(_actions(self.open_button, self.exclusions_button))
+        self.models = button("安装模型", "InstallModel")
+        self.models_menu = QMenu(self.models)
+        self.models.setMenu(self.models_menu)
+        state.addLayout(_actions(self.open_button, self.exclusions_button, self.models))
         layout.addWidget(card)
 
-        layout.addWidget(label("关联目录与索引任务", "SectionTitle"))
+        self.progress = QProgressBar()
+        self.progress.setFormat("%p%")
+        self.progress.setMaximumHeight(15)
+        self.progress_note = label("正在统计任务…", "Hint", wrap=True)
+        self._sample = None
+        self.task_filter = QComboBox()
+        for code, title in (
+            ("tasks", "优先处理失败项"),
+            ("failed", "失败"),
+            ("ocr", "需要 OCR"),
+            ("partial", "部分完成"),
+            ("pending", "待处理"),
+            ("empty", "无正文"),
+            ("missing", "已缺失"),
+        ):
+            self.task_filter.addItem(title, code)
+        self.task_prev = button("上一页", "TaskPrev")
+        self.task_next = button("下一页", "TaskNext")
+        self.task_offset = 0
+        layout.addWidget(self.progress_note)
+        layout.addWidget(self.progress)
+        layout.addLayout(_actions(self.task_filter, self.task_prev, self.task_next))
+
         self.tasks = _list("IndexTasks", "关联目录和待处理文件")
         layout.addWidget(self.tasks, 1)
         self.unlink_button = button("取消关联", "UnlinkDirectory")
@@ -991,9 +1117,30 @@ class SettingsPage(QWidget):
         item = self.tasks.currentItem()
         return item.data(ROLE) if item is not None else None
 
+    def update_progress(self, counts):
+        total = sum(counts.get(s, 0) for s in STATUS if s != "missing")
+        pending = counts.get("pending", 0)
+        self.progress.setRange(0, max(1, total))
+        self.progress.setValue(total - pending)
+        rate = ""
+        now = monotonic()
+        if self._sample is not None:
+            before, last = self._sample
+            elapsed = now - before
+            if elapsed > 0.5 and pending < last and not self.pause.isChecked():
+                speed = (last - pending) / elapsed
+                rate = f" · {speed:.1f} 份/秒 · 约 {pending / speed / 60:.1f} 分钟"
+        self._sample = (now, pending)
+        self.progress_note.setText(
+            f"待处理 {pending:,} / {total:,} · 失败 {counts.get('failed', 0):,} · 缺失 {counts.get('missing', 0):,} · 待建向量 {counts.get('vectors_pending', 0):,}"
+            + rate
+        )
+
     def show_tasks(self, files: list[FileRecord], sources: list[Source]) -> None:
         selected = self.selected_task()
-        entries = [*sources, *files]
+        self.task_prev.setEnabled(self.task_offset > 0)
+        self.task_next.setEnabled(len(files) > 100)
+        entries = [*sources, *files[:100]]
         if self.tasks.count() == len(entries) and all(
             self.tasks.item(i).data(ROLE) == item for i, item in enumerate(entries)
         ):

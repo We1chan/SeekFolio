@@ -646,20 +646,26 @@ class Library:
                 if existing is not None:
                     self._index(existing, parser, missing_allowed=True, verify=True)
 
-    def index_registered(self, source: Source) -> Generator[None]:
+    def index_registered(
+        self, source: Source, *, images: bool | None = None
+    ) -> Generator[None, None, bool]:
         warning = False
         after = 0
         with closing(self._document_parser()) as parser:
-            while batch := self.store.source_batch(source.id, after):
+            while batch := self.store.source_batch(source.id, after, images=images):
                 for file in batch:
                     warning = not self._index(file, parser, missing_allowed=False) or warning
                     yield
                 after = batch[-1].id
+        if images is not None:
+            return warning
         if source.status == "indexing":
             reason = (
                 source.reason + " 部分文件在索引时移除，等待复查。" if warning else source.reason
             )
             self.store.update_source(source.id, "failed" if warning else "ready", reason)
+
+        return warning
 
     def retry(self, file_id: int) -> None:
         file = self.store.file(file_id)

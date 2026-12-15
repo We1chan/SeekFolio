@@ -17,11 +17,13 @@ from seekfolio.documents import (
     MAX_FILE_BYTES,
     PRESENTATION_EXTENSIONS,
     SHEET_EXTENSIONS,
+    file_extension,
 )
 from seekfolio.library import (
     FileAccessError,
     Library,
     _continue,
+    _excluded_name,
     _fingerprint,
     _hash_file,
     _key,
@@ -146,7 +148,13 @@ class Organizer:
                 raise FileAccessError("请选择受管副本。")
             self.store.save_tags(file_id, tuple(tags.values()))
 
-    def preview(self, file_ids: Iterable[int], folder: str | None = None) -> MovePlan:
+    def preview(
+        self,
+        file_ids: Iterable[int],
+        folder: str | None = None,
+        *,
+        recommendations: dict | None = None,
+    ) -> MovePlan:
         target_dir = _relative_path(folder, allow_root=True) if folder is not None else None
         with self.store.organization_lock:
             if target_dir is not None:
@@ -166,7 +174,11 @@ class Organizer:
                 if (
                     file is None
                     or file_id in unresolved
-                    or (target_dir is None and (archived(file) or not file.sha256))
+                    or (
+                        target_dir is None
+                        and recommendations is None
+                        and (archived(file) or not file.sha256)
+                    )
                     or not file.identity
                     or file.import_from is not None
                     or file.status == "missing"
@@ -194,15 +206,36 @@ class Organizer:
                     Path(ARCHIVE_ROOT) / suggested_tag(file) if target_dir is None else target_dir
                 )
                 relative = parent / file.name
+                if recommendations is not None:
+                    if file_id not in recommendations:
+                        continue
+                    dest, version, sha = recommendations[file_id]
+                    if version != file.version or sha != file.sha256:
+                        raise FileAccessError("建议已过期，请重新预览。")
+                    relative = _relative_path(str(dest))
+                    if _key(relative) == _key(Path(file.relative_path)):
+                        continue
+                    if file_extension(relative) != file.extension or any(
+                        _excluded_name(p) for p in relative.parts
+                    ):
+                        raise FileAccessError("建议名称或文件类型无效。")
+                    parent = relative.parent
+                    try:
+                        _require_directory(self.workspace / parent)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        raise FileAccessError(_reason(exc)) from exc
                 if _key(relative) in reserved or os.path.lexists(self.workspace / relative):
                     if target_dir is not None:
                         raise FileAccessError(
                             f"目标位置已有同名文件或目录。\n{self.workspace / relative}"
                         )
-                    relative = parent / f"副本 {file.id}" / file.name
+                    basename = relative.name
+                    relative = parent / f"副本 {file.id}" / basename
                     number = 2
                     while _key(relative) in reserved or os.path.lexists(self.workspace / relative):
-                        relative = parent / f"副本 {file.id}-{number}" / file.name
+                        relative = parent / f"副本 {file.id}-{number}" / basename
                         number += 1
                 reserved.add(_key(relative))
                 items.append(
@@ -255,7 +288,11 @@ class Organizer:
 
     def _paths(self, item: MoveItem, undo: bool) -> tuple[Path, Path]:
         origin, destination = _relative_path(item.origin), _relative_path(item.destination)
-        if origin.name != destination.name or _key(origin) == _key(destination):
+        if (
+            file_extension(origin) != file_extension(destination)
+            or _key(origin) == _key(destination)
+            or any(_excluded_name(part) for part in destination.parts)
+        ):
             raise FileAccessError("计划中的文件名或目标位置无效。")
         return (destination, origin) if undo else (origin, destination)
 

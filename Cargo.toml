@@ -1,0 +1,23 @@
+[package]
+name = "seekfolio-core"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+include = [
+    "rust/**/*.rs", "Cargo.lock", "pyproject.toml", "README.md",
+    "src/seekfolio/**/*.py", "src/seekfolio/resources/*",
+]
+
+[lib]
+name = "_core"
+path = "rust/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyo3 = { version = "0.27.2", features = ["abi3-py312", "generate-import-lib"] }
+tempfile = "3"
+bytemuck = "1"
+
+[profile.release]
+codegen-units = 4

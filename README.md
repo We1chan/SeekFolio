@@ -4,7 +4,9 @@ SeekFolio（原名 FileMind）是《智能软件工程》课程项目。Windows 
 
 ## 在 Windows 上运行
 
-在仓库根目录打开 PowerShell。开发环境使用 Windows x64、Python 3.12 和 uv。尚未安装 uv 时，可运行 `winget install --id astral-sh.uv --exact`，再重新打开 PowerShell。
+安装版可双击 `SeekFolio-0.2.0.dev1-x64.msi`，从开始菜单打开 SeekFolio。当前为未签名的本地开发构建，自带 Python、Qt、Rust 扩展与 OCR。资料库默认为 `%LOCALAPPDATA%\SeekFolio`，和源码版分开。其他模型请在「设置与任务 → 安装模型」按需下载。首次打开旧库会升级到结构版本 11，建议先关闭应用并备份整个资料库。
+
+从源码运行需要 Windows x64、Python 3.12、uv、Rust 1.88+ 和对应的链接器，推荐 Rust stable MSVC 与 Visual Studio C++ 桌面构建工具。在仓库根目录打开 PowerShell。尚未安装 uv 时，可运行 `winget install --id astral-sh.uv --exact`，再重新打开 PowerShell。
 
 ```powershell
 . .\scripts\dev-env.ps1
@@ -38,6 +40,10 @@ uv run --locked seekfolio
 
 「文件名与路径」逐个显示匹配的文件。内容检索合并 SHA-256 相同的非空文件，并显示匹配范围内的副本数。点击结果或问答引用可预览对应的页、幻灯片、段落或行范围。文本支持 UTF-8、带 BOM 的 UTF-16 和 GB18030。
 
+「筛选」还可叠加标签、修改时间、大小范围。每页追加 30 个结果，支持取消。历史、收藏和最近预览保存在当前资料库，各保留最多 30 条，可在「历史与收藏」中清除历史。Ctrl+K 打开快速搜索。通过「资料助手」可选配系统快捷键，默认关闭。选中文档后 Ctrl+F 查找该文件正文中的匹配片段。
+
+「资料助手 → Office 版式预览」用本机桌面 Office 转换 DOCX、XLSX 或 PPTX 只读临时副本。只对可信文档使用。含外链、公式、活动字段等内容的文件可能无法转换，仍可查看已索引文字。引用依据始终为原始段落、工作表行号或幻灯片号。
+
 ### 扫描件与图片识别
 
 导入图片、扫描版 PDF，或关联它们所在的目录即可开始识别。微信、QQ 等应用已保存到本机的普通图片可以用同一方式接入。OCR 模型随锁定依赖安装，识别在本机后台运行。
@@ -64,13 +70,30 @@ uv run --locked python -m seekfolio --install-model
 
 Windows x64 优先用 DirectML GPU 计算 BGE 向量，GPU 不可用时会回退到 CPU。「设置与任务」会显示当前推理设备。PDF、Office 和文本的解析由 CPU 执行。已有的向量在切换推理设备后可以继续使用。
 
+### 可选图文检索与精排
+
+在「检索模式」菜单选择「以文搜图」，中文 CLIP 按视觉相似度返回推荐，首次建立图片向量需要时间。可在「资料助手」开启 BGE 精排，重新比较混合检索前 12 个候选中的正文。精排默认关闭，测试集上的收益和延迟见[扩展评测](docs/evaluation.md)。
+
+```powershell
+uv run --locked python -m seekfolio --install-extra clip
+uv run --locked python -m seekfolio --install-extra reranker
+```
+
+两套额外模型含分词器分别约 191 MB 和 296 MB，在本机 CPU 推理。下载会连接模型托管站点。只安装所需模型即可。
+
 ### 带引用问答
+
+本机模式可在「设置与任务」勾选「本机大模型」，默认使用 `http://127.0.0.1:11434/v1/chat/completions` 与 `qwen3:4b`。需另行启动兼容服务。可配置 `SEEKFOLIO_LOCAL_LLM_URL`（仅限回环地址）、`SEEKFOLIO_LOCAL_LLM_MODEL` 和 `SEEKFOLIO_LOCAL_LLM_API_KEY`。本机与远程选项互斥，启动时均关闭。
+
+「资料助手」支持摘要、知识点、复习提纲、对比和追问。可选 1–8 份文档，最多抽取 8 段。追问沿用当前范围和最多三个先前问题，切换问答方式时清空。界面先显示本地证据，模型返回后验证引用再展示答案。未启用模型时提供原文摘录。
 
 问答默认展示带位置的原文摘录。使用兼容 Chat Completions 的服务时，在启动前设置 `SEEKFOLIO_LLM_URL`（完整的 HTTPS 接口地址）、`SEEKFOLIO_LLM_MODEL` 和 `SEEKFOLIO_LLM_API_KEY`。直连 OpenAI 可用 `https://api.openai.com/v1/chat/completions` 和模型名 `gpt-6-luna`。参见 [OpenAI 官方模型文档](https://developers.openai.com/api/docs/models/gpt-6-luna)。
 
 如果 SeekFolio 已在托盘运行，先通过托盘菜单退出，再从有配置的环境启动。打开「设置与任务」，勾选「允许远程问答」后，问答会向指定服务发送当前问题、限定范围内的相关摘录及引用编号。证据不足时会说明原因，并保留已找到的摘录。服务不可用或引用校验失败时也可查看原文摘录。
 
 ### 智能整理
+
+「内容分析」可查看空间占用、比较勾选的 2–120 个受管副本，并按正文建议课程目录或文件名。近似重复以文本抽样估算，硬链接会影响空间估计。所有改名和移动都需要预览并确认。检索页「资料助手」可推荐相似资料。
 
 在「文件库」选择文件并点击「编辑标签」，可手动填写标签或采纳根据格式和文件名生成的建议。受管副本和只读关联文件均可添加标签。「智能整理 → 受管文件」也支持编辑受管副本的标签。
 
@@ -103,6 +126,9 @@ uv run --locked python -m seekfolio --check --data-dir .\data\check
 - 单独安装的应用默认使用 `%LOCALAPPDATA%\SeekFolio`。要继续使用旧目录，用 `--data-dir` 指定 `%LOCALAPPDATA%\FileMind`。
 
 ## 开发文档
+
+- [课堂演示与答辩提纲](docs/defense.md)
+- [Rust 核心与部署决策](docs/adr/0002-rust-core.md)
 
 - [文档索引](docs/README.md)
 - [开发与版本管理](docs/development.md)

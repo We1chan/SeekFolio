@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QEvent, QSize, Qt, QThread, QTimer, QUrl
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QCloseEvent,
     QColor,
@@ -45,6 +45,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from seekfolio import insights
 from seekfolio.config import AppPaths
 from seekfolio.continuous import ContinuousIndex
 from seekfolio.documents import EXTENSIONS, IMAGE_EXTENSIONS, MAX_FILE_BYTES, OCR_LOCATION_SUFFIX
@@ -58,10 +59,11 @@ from seekfolio.library import (
 )
 from seekfolio.organize import OrganizationSnapshot
 from seekfolio.qa import Questions, RemoteSettings
-from seekfolio.search import MAX_QUERY_CHARS, Search, SearchResult
+from seekfolio.search import MAX_QUERY_CHARS, Search
 from seekfolio.storage import FileRecord, LocalStore, Passage, Source, StorageStatus
 from seekfolio.text_index import highlight_terms
 from seekfolio.ui.image_viewer import ImagePreview
+from seekfolio.ui.jobs import Task
 from seekfolio.ui.organization import TagDialog
 from seekfolio.ui.organize_page import OrganizePage
 from seekfolio.ui.pages import (
@@ -77,7 +79,9 @@ from seekfolio.ui.pages import (
     label,
 )
 from seekfolio.ui.pdf_reader import PdfReader
+from seekfolio.ui.search_actions import SearchActions
 from seekfolio.ui.theme import WINDOW_STYLE, NavigationDelegate, application_icon, line_icon
+from seekfolio.ui.tools import DesktopTools
 from seekfolio.ui.tray import TrayMenu, tray_icon
 from seekfolio.windows import (
     CAPTION_BUTTON_WIDTH,
@@ -154,30 +158,9 @@ def _decode_qimage(data: bytes) -> QImage:
     return QImage(raw, width, height, width * 3, QImage.Format.Format_RGB888).copy()
 
 
-class Task(QThread):
-    def __init__(
-        self,
-        parent: QWidget,
-        operation: Callable[[Callable[[], bool]], Any],
-        completed: Callable[[Any], None],
-    ) -> None:
-        super().__init__(parent)
-        self.operation = operation
-        self.completed = completed
-        self.result = None
-        self.error = ""
+class MainWindow(SearchActions, QMainWindow):
+    evidence_ready = Signal(int, object)
 
-    def run(self) -> None:
-        try:
-            self.result = self.operation(self.isInterruptionRequested)
-        except FileAccessError as error:
-            self.error = str(error)
-        except Exception:
-            logging.getLogger(__name__).exception("SeekFolio background task failed")
-            self.error = "任务未完成。请检查资料库路径和本地存储，再重试。"
-
-
-class MainWindow(QMainWindow):
     def __init__(
         self,
         paths: AppPaths,
@@ -195,8 +178,16 @@ class MainWindow(QMainWindow):
         self.questions = Questions(self.search)
         self.remote = RemoteSettings.from_environment()
         self.monitor = ContinuousIndex(self.library, self.search.semantic) if monitor else None
+        if self.monitor:
+            self.monitor.visual = self.search.visual
         self.tray: QSystemTrayIcon | None = None
         self.task: Task | None = None
+        self.search_tasks: set[Task] = set()
+        self._pending_search = None
+        self._search_id = 0
+        self._active_query = ""
+        self._preferences = {}
+        self._conversation = None
         self.catalog_task: Task | None = None
         self.preview_task: Task | None = None
         self.organization_task: Task | None = None
@@ -210,6 +201,7 @@ class MainWindow(QMainWindow):
         self._organization_pending_task: (
             tuple[int, str, Callable[[Callable[[], bool]], Any], Callable[[Any], None]] | None
         ) = None
+        self._progress_revision = -1
         self._catalog_revision = -1
         self._catalog_request = 0
         self._catalog_pending = False
@@ -307,6 +299,15 @@ class MainWindow(QMainWindow):
         self._show_page(selected)
         self.navigation.currentRowChanged.connect(self._navigate)
         self._connect_actions()
+        self.tools = DesktopTools(self)
+        self.evidence_ready.connect(self._show_evidence)
+        for title in ("摘要", "知识点", "复习提纲", "对比所选文档"):
+            self.search_page.study_menu.addAction(
+                title, lambda checked=False, t=title: self._study(t)
+            )
+        self.search_page.study_menu.addAction("继续追问…", self._follow)
+        self.settings_page.remote.toggled.connect(self._answer_mode_changed)
+        self.settings_page.local.toggled.connect(self._answer_mode_changed)
         self._reload_library()
         if PAGES[selected].key == "organize":
             self._reload_organization()
@@ -333,6 +334,8 @@ class MainWindow(QMainWindow):
 
     def nativeEvent(self, event_type, message):
         if self._frame is not None and event_type == b"windows_generic_MSG":
+            if hasattr(self, "tools") and self.tools.handle(int(message)):
+                return True, 0
             result = self._frame.handle_message(int(message))
             if result is not None:
                 return True, result
@@ -663,6 +666,23 @@ class MainWindow(QMainWindow):
         search = self.search_page
         search.search_requested.connect(lambda query: self._search(False, query=query))
         search.scope_changed.connect(self._search_scope_changed)
+        search.cancel.clicked.connect(lambda: self._cancel_search(True))
+        search.more.clicked.connect(
+            lambda: (
+                self._search(
+                    False,
+                    query=search.last_search.query,
+                    limit=search.shown_limit + 30,
+                    within_file=search.last_search.result.within_file,
+                )
+                if search.last_search
+                else None
+            )
+        )
+        search.mode.currentIndexChanged.connect(
+            lambda: self._cancel_search(True) if self._active_query else None
+        )
+
         search.ask_action.triggered.connect(lambda: self._search(True))
         search.scope_button.clicked.connect(lambda: search.choose_scope(self.store))
         search.locate_action.triggered.connect(lambda: self._locate(self._result_file()))
@@ -685,6 +705,12 @@ class MainWindow(QMainWindow):
         organize.detail_changed.connect(self._organization_detail)
         organize.save_tags.clicked.connect(self._save_organization_tags)
         organize.tag_input.returnPressed.connect(self._save_organization_tags)
+        organize.classify.triggered.connect(lambda: self._preview_organization(smart="classify"))
+        organize.rename.triggered.connect(lambda: self._preview_organization(smart="rename"))
+        organize.near.triggered.connect(lambda: self._analysis("near"))
+        organize.space.triggered.connect(lambda: self._analysis("space"))
+        search.study_menu.addAction("Office 版式预览", self._office_preview)
+        search.study_menu.addAction("推荐相似资料", lambda: self._analysis("related"))
         organize.preview.clicked.connect(self._preview_organization)
         organize.preview_folder.clicked.connect(lambda: self._preview_organization(custom=True))
         organize.history.currentIndexChanged.connect(self._show_organization_plan)
@@ -693,13 +719,57 @@ class MainWindow(QMainWindow):
 
         settings = self.settings_page
         settings.open_button.clicked.connect(self._open_data_dir)
+        for code, title in (
+            ("bge", "语义检索 · 95 MB"),
+            ("image", "画面标签 · 10 MB"),
+            ("clip", "中文以文搜图 · 191 MB"),
+            ("reranker", "混合检索精排 · 296 MB"),
+        ):
+            settings.models_menu.addAction(
+                title, lambda checked=False, c=code: self._install_model(c)
+            )
         settings.exclusions_button.clicked.connect(self._edit_exclusions)
         settings.tasks.currentItemChanged.connect(self._task_detail)
+
+        def change_tasks(offset):
+            settings.task_offset = max(0, offset)
+            self._reload_library()
+
+        settings.task_filter.currentIndexChanged.connect(lambda: change_tasks(0))
+        settings.task_prev.clicked.connect(lambda: change_tasks(settings.task_offset - 100))
+        settings.task_next.clicked.connect(lambda: change_tasks(settings.task_offset + 100))
         settings.retry_button.clicked.connect(lambda: self._retry(settings.selected_task()))
         settings.unlink_button.clicked.connect(self._unlink_directory)
         settings.startup.toggled.connect(self._toggle_startup)
         if self.monitor is not None:
             settings.pause.toggled.connect(self.monitor.pause)
+
+    def _install_model(self, code):
+        from seekfolio import neural
+        from seekfolio.embeddings import install_model
+        from seekfolio.image_labels import install_image_model
+        from seekfolio.model_files import ModelError
+
+        def download(stop):
+            try:
+                if code == "bge":
+                    install_model(self.paths.model)
+                elif code == "image":
+                    install_image_model(self.paths.image_model)
+                else:
+                    neural.install(self.paths.model.parent, code)
+            except (OSError, ModelError) as exc:
+                raise FileAccessError("下载或校验失败，请检查网络后重试。") from exc
+
+        def ready(_):
+            self.tools.precise.setEnabled(self.search.reranker.installed())
+            if code == "image":
+                self.settings_page.image_model_status.setText("已启用 · MobileNetV3-Small · CPU")
+            if self.monitor:
+                self.monitor.refresh()
+            self.statusBar().showMessage("本地模型已就绪。精排需在资料助手中开启。", 6000)
+
+        self._start("正在下载并校验模型…", download, ready)
 
     def _edit_exclusions(self) -> None:
         sources = [Path(source.path) for source in self.store.sources()]
@@ -884,7 +954,7 @@ class MainWindow(QMainWindow):
         if task.error:
             if active == self._preview_request:
                 self.statusBar().showMessage(task.error, 8000)
-                if self.detail_hint.isVisible() and self.detail_hint.text().startswith("正在读取"):
+                if self.detail_hint.isVisible() and self.detail_hint.text().startswith("正在"):
                     self.detail_hint.setText(task.error)
         else:
             task.completed(task.result)
@@ -977,6 +1047,8 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self.closing = True
+        self.tools.release()
+        self._cancel_search()
         self._filter_delay.stop()
         self._catalog_pending = False
         self._cancel_preview()
@@ -991,6 +1063,7 @@ class MainWindow(QMainWindow):
         self._start_catalog_task()
         if (
             self.catalog_task is not None
+            or self.search_tasks
             or self.preview_task is not None
             or self.organization_task is not None
         ):
@@ -1022,6 +1095,10 @@ class MainWindow(QMainWindow):
         self.close()
 
     def shutdown(self) -> None:
+        self.tools.release()
+        self._cancel_search()
+        for task in list(self.search_tasks):
+            task.wait()
         self.pdf.reset()
         self.image_preview.reset()
         self.closing = True
@@ -1048,6 +1125,10 @@ class MainWindow(QMainWindow):
         elif self.monitor is not None:
             self.monitor.stop()
 
+    def save_preference(self, name, value):
+        self._preferences[name] = value
+        self._start_catalog_task()
+
     def _reload_library(self) -> None:
         if not self.closing and not self._filter_delay.isActive():
             self._catalog_request += 1
@@ -1059,7 +1140,11 @@ class MainWindow(QMainWindow):
             return
         load = self._catalog_pending and not self.closing and not self._filter_delay.isActive()
         preference = self._pending_page
-        if not load and preference is None:
+        preferences = self._preferences
+        self._preferences = {}
+        task_kind = self.settings_page.task_filter.currentData()
+        task_offset = self.settings_page.task_offset
+        if not load and preference is None and not preferences:
             return
         self._pending_page = None
         if load:
@@ -1070,6 +1155,8 @@ class MainWindow(QMainWindow):
         store = self.store
 
         def read(_stop: Callable[[], bool]) -> Any:
+            for name, value in preferences.items():
+                store.set_preference(name, value)
             if preference is not None:
                 try:
                     store.set_preference(LAST_PAGE, preference)
@@ -1078,6 +1165,7 @@ class MainWindow(QMainWindow):
             if not load:
                 return None
             revision = store.catalog_revision
+            vector_revision = store.vector_revision
             start = offset
             records = store.files(limit=PAGE_SIZE + 1, offset=start, name=query)
             if not records and start:
@@ -1089,14 +1177,26 @@ class MainWindow(QMainWindow):
                 records,
                 store.counts(),
                 store.sources(),
-                store.files(limit=100, status="tasks"),
+                store.files(limit=101, offset=task_offset, status=task_kind),
+                store.task_counts(),
+                vector_revision,
             )
 
         def show(snapshot: Any) -> None:
             if snapshot is None or request != self._catalog_request:
                 return
             initial = self._catalog_revision == -1
-            self._catalog_revision, self.offset, records, counts, sources, tasks = snapshot
+            (
+                self._catalog_revision,
+                self.offset,
+                records,
+                counts,
+                sources,
+                tasks,
+                progress,
+                self._progress_revision,
+            ) = snapshot
+            self.settings_page.update_progress(progress)
             self.library_page.show_files(records, counts, self.offset)
             self.settings_page.show_tasks(tasks, sources)
             self.search_page.show_sources(sources)
@@ -1136,7 +1236,13 @@ class MainWindow(QMainWindow):
         self._update_tray()
         if not self.isVisible() or self.task is not None or self.monitor is None:
             return
-        if self.catalog_task is None and self._catalog_revision != self.store.catalog_revision:
+        if self.catalog_task is None and (
+            self._catalog_revision != self.store.catalog_revision
+            or (
+                self.settings_page.isVisible()
+                and self._progress_revision != self.store.vector_revision
+            )
+        ):
             self._reload_library()
         self.settings_page.model_status.setText(self.search.semantic.status)
         if self.monitor.error:
@@ -1389,10 +1495,58 @@ class MainWindow(QMainWindow):
 
         self._start("正在保存标签…", save, show, writes=True)
 
-    def _preview_organization(self, *, custom: bool = False) -> None:
+    def _analysis(self, kind):
+        selected = self.organize_page.checked_files()
+        file = self._result_file()
+
+        def run(stop):
+            if kind == "space":
+                return insights.space_report(self.store)
+            if kind == "near":
+                pairs = insights.similar(self.library, selected, stop)
+                return "依据正文抽样的相似度，需人工核对。\n\n" + (
+                    "\n".join(
+                        f"{score:.0%}  {a.relative_path}  ↔  {b.relative_path}"
+                        for a, b, score in pairs[:100]
+                    )
+                    or "没有找到相似的不同版本。"
+                )
+            if not file:
+                raise FileAccessError("请先选择一份检索结果。")
+            return insights.related(self.library, file, self.search.semantic, stop)
+
+        def show(result):
+            if kind == "related":
+                if not result:
+                    self.statusBar().showMessage("没有找到其他相关文档。", 4000)
+                    return
+                options = [f"{i}. {f.name} · {loc}" for i, (f, loc) in enumerate(result, 1)]
+                text, ok = QInputDialog.getItem(
+                    self, "推荐相似资料", "选择要预览的文件", options, 0, False
+                )
+                if ok:
+                    f = result[options.index(text)][0]
+                    self.tools.restore(
+                        {"query": f.name, "mode": "filename", "scope": {"file_ids": [f.id]}}
+                    )
+                return
+            dialog = QDialog(self)
+            dialog.setWindowTitle("空间占用" if kind == "space" else "相似文档")
+            dialog.resize(620, 420)
+            layout = QVBoxLayout(dialog)
+            box = QPlainTextEdit()
+            box.setReadOnly(True)
+            box.setPlainText(result)
+            layout.addWidget(box)
+            dialog.exec()
+
+        self._start("正在分析本地资料…", run, show)
+
+    def _preview_organization(self, *, custom: bool = False, smart=None) -> None:
         page = self.organize_page
         selected = page.checked_files()
         if not selected:
+            self.statusBar().showMessage("请先勾选受管文件。", 3500)
             return
         organizer = self.library.organizer
         folder = None
@@ -1405,7 +1559,20 @@ class MainWindow(QMainWindow):
         self._cancel_organization()
 
         def preview(stop: Callable[[], bool]) -> OrganizationSnapshot:
-            plan = organizer.preview(selected, folder)
+            proposed = (
+                insights.proposals(
+                    self.library,
+                    self.search.semantic,
+                    selected,
+                    rename=smart == "rename",
+                    cancelled=stop,
+                )
+                if smart
+                else None
+            )
+            if stop():
+                return None
+            plan = organizer.preview(selected, folder, recommendations=proposed)
             return organizer.snapshot(plan.id, stop)
 
         def show(snapshot: OrganizationSnapshot) -> None:
@@ -1467,48 +1634,6 @@ class MainWindow(QMainWindow):
 
         self._start(f"正在{action}…", execute, show, writes=True)
 
-    def _search_scope_changed(self) -> None:
-        page = self.search_page
-        if page.last_search is not None:
-            self._search(False, query=page.last_search.query)
-
-    def _search(self, ask: bool, *, query: str | None = None) -> None:
-        if self.task is not None or self.closing:
-            return
-        page = self.search_page
-        query = (page.query.text() if query is None else query).strip()
-        if not query:
-            page.query.setFocus()
-            return
-        if self.pages.currentWidget() is page:
-            self._reset_detail()
-        page.clear_results(keep_saved_search=ask)
-        mode, scope = page.filters()
-        if ask:
-            remote = self.remote if self.settings_page.remote.isChecked() else None
-            self._start(
-                "正在检索证据并生成问答…",
-                lambda stop: self.questions.ask(
-                    query, mode, scope, remote, stop, wait_for_vectors=self.monitor is None
-                ),
-                page.show_answer,
-            )
-        else:
-
-            def show(result: SearchResult) -> None:
-                if page.filters()[1] == scope:
-                    page.show_search(result, query, scope)
-                else:
-                    self._search(False, query=query)
-
-            self._start(
-                "正在检索资料库…",
-                lambda stop: self.search.find(
-                    query, mode, scope, cancelled=stop, wait_for_vectors=self.monitor is None
-                ),
-                show,
-            )
-
     def _preview_file(self) -> None:
         file = self.library_page.selected_file()
         if file is not None and file.status in {"ready", "cataloged"}:
@@ -1521,6 +1646,10 @@ class MainWindow(QMainWindow):
 
     def _preview_citation(self, item: QListWidgetItem) -> None:
         citation = item.data(ROLE)
+        viewed = citation if isinstance(citation, FileRecord) else citation.passage.file
+        self.tools.record(
+            "opened", {"query": viewed.name, "mode": "filename", "scope": {"file_ids": [viewed.id]}}
+        )
         if isinstance(citation, FileRecord):
             self._reset_detail(release_pdf=False)
             if (citation.extension == ".pdf" and citation.status == "ready") or (

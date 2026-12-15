@@ -105,6 +105,8 @@ def wait_for_task(window: MainWindow) -> None:
     def busy() -> bool:
         return (
             window.task is not None
+            or bool(window.search_tasks)
+            or window._pending_search is not None
             or window.catalog_task is not None
             or window.preview_task is not None
             or window._preview_pending is not None
@@ -1127,3 +1129,78 @@ def test_pdf_reader_reuses_worker_across_documents_and_supports_zoom_and_keys(
         assert reader.process is None
     finally:
         close_window(window)
+
+
+def test_new_request_wins_and_recent_search_paginates(app, tmp_path, monkeypatch):
+    paths = AppPaths.resolve(tmp_path / "app")
+    paths.prepare()
+    store = LocalStore(paths.database)
+    w = MainWindow(paths, store, store.initialize())
+    started, release = Event(), Event()
+    original = w.search.find
+
+    def slow(query, *args, **kwargs):
+        if query == "obsolete":
+            started.set()
+            release.wait(6)
+            kwargs["cancelled"] = lambda: False
+        return original(query, *args, **kwargs)
+
+    monkeypatch.setattr(w.search, "find", slow)
+    try:
+        docs = []
+        for i in range(33):
+            doc = tmp_path / f"batchquery{i:02}.txt"
+            doc.write_text(f"study chapter {i}", encoding="utf8")
+            docs.append(doc)
+        w.library.import_files(docs)
+        w.show()
+        w.navigation.setCurrentRow(1)
+        page = w.search_page
+        page.query.setText("obsolete")
+        page.find_button.click()
+        assert started.wait(3)
+        assert page.find_button.isEnabled()
+        w.tools.field.setText("batchquery00")
+        w.tools.submit()
+        for _ in range(160):
+            QTest.qWait(20)
+            if page.last_search is not None:
+                break
+        assert page.last_search and page.last_search.query == "batchquery00"
+        release.set()
+        wait_for_task(w)
+        assert page.last_search.query == "batchquery00"
+        page.mode.setCurrentIndex(page.mode.findData("filename"))
+        page.query.setText("batchquery")
+        page.find_button.click()
+        wait_for_task(w)
+        assert page.results.count() == 30 and page.more.isVisible()
+        page.results.setCurrentRow(24)
+        item = w._result_file()
+        page.more.click()
+        wait_for_task(w)
+        assert page.results.count() == 33 and not page.more.isVisible()
+        assert w._result_file().id == item.id
+        page.extra = {"tag": "absent"}
+        entry = w.tools.data["recent"][0]
+        w.tools.restore(entry)
+        wait_for_task(w)
+        assert page.results.count() == 30 and not page.extra
+        w.tools.clear()
+        assert not w.tools.data.get("recent")
+        page.set_file_scope((item.id,), refresh=False)
+        page.query.setText("study")
+        w._search(True)
+        wait_for_task(w)
+        assert w._conversation[1] == ("study",)
+        page.query.setText("chapter")
+        w._search(True, follow=True)
+        wait_for_task(w)
+        assert w._conversation[1] == ("study", "chapter")
+        w.settings_page.local.toggle()
+        assert w._conversation is None
+        w.settings_page.local.toggle()
+    finally:
+        release.set()
+        close_window(w)
