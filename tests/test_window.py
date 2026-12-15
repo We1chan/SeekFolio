@@ -13,6 +13,8 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
+    QDialog,
     QDialogButtonBox,
     QFileDialog,
     QInputDialog,
@@ -1203,4 +1205,37 @@ def test_new_request_wins_and_recent_search_paginates(app, tmp_path, monkeypatch
         w.settings_page.local.toggle()
     finally:
         release.set()
+        close_window(w)
+
+
+def test_exclusion_dialog_saves_each_group_without_changing_custom_folders(
+    app, tmp_path, monkeypatch
+):
+    paths = AppPaths.resolve(tmp_path / "app")
+    paths.prepare()
+    store = LocalStore(paths.database)
+    w = MainWindow(paths, store, store.initialize())
+    root = tmp_path / "source"
+    custom = root / "custom"
+    custom.mkdir(parents=True)
+    w.library.register_directory(root)
+    w.library.set_excluded_directories([custom])
+
+    def save(dialog):
+        boxes = {box.objectName(): box for box in dialog.findChildren(QCheckBox)}
+        assert set(boxes) == {"Exclude_ai", "Exclude_chat", "Exclude_apps"}
+        assert all(box.isChecked() for box in boxes.values())
+        boxes["Exclude_chat"].setChecked(False)
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(QDialog, "exec", save)
+    try:
+        w._edit_exclusions()
+        wait_for_task(w)
+        from seekfolio.library import Library
+
+        reopened = Library(paths, store)
+        assert reopened.exclusion_presets == {"ai", "apps"}
+        assert reopened.excluded_directories == (custom,)
+    finally:
         close_window(w)

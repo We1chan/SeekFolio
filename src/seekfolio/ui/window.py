@@ -23,6 +23,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -49,6 +50,7 @@ from seekfolio import insights
 from seekfolio.config import AppPaths
 from seekfolio.continuous import ContinuousIndex
 from seekfolio.documents import EXTENSIONS, IMAGE_EXTENSIONS, MAX_FILE_BYTES, OCR_LOCATION_SUFFIX
+from seekfolio.exclusions import PRESETS
 from seekfolio.image_labels import image_model_installed
 from seekfolio.library import (
     DuplicateReport,
@@ -778,9 +780,17 @@ class MainWindow(SearchActions, QMainWindow):
             return
         dialog = QDialog(self)
         dialog.setWindowTitle("管理排除目录")
-        dialog.resize(600, 360)
+        dialog.resize(620, 476)
         layout = QVBoxLayout(dialog)
-        layout.addWidget(label("选择已关联来源下无需索引的目录。", "Hint"))
+        layout.addWidget(label("勾选要跳过的内容。保存后移除相应索引，保留原文件。", "Hint"))
+        presets = {}
+        for key, title in PRESETS.items():
+            checkbox = QCheckBox(title)
+            checkbox.setObjectName(f"Exclude_{key}")
+            checkbox.setChecked(key in self.library.exclusion_presets)
+            layout.addWidget(checkbox)
+            presets[key] = checkbox
+        layout.addWidget(label("其他排除目录", "Hint"))
         entries = QListWidget()
         entries.setAccessibleName("排除目录")
         entries.addItems(list(map(str, self.library.excluded_directories)))
@@ -825,8 +835,10 @@ class MainWindow(SearchActions, QMainWindow):
             return
         directories = [Path(entries.item(i).text()) for i in range(entries.count())]
 
+        selected = {key for key, box in presets.items() if box.isChecked()}
+
         def apply(stop: Callable[[], bool]) -> None:
-            self.library.set_excluded_directories(directories)
+            self.library.set_excluded_directories(directories, presets=selected)
             if self.monitor is None:
                 self.library.refresh(stop)
             else:

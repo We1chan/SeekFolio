@@ -31,6 +31,7 @@ from seekfolio.documents import (
     DocumentParser,
     file_extension,
 )
+from seekfolio.exclusions import PREFERENCE, PRESETS, exclusion_category
 from seekfolio.file_metadata import file_metadata
 from seekfolio.image_labels import IMAGE_LABEL_VERSION, image_model_installed
 from seekfolio.storage import (
@@ -243,6 +244,9 @@ class Library:
             map(Path, json.loads(store.get_preference(_EXCLUSIONS) or "[]"))
         )
 
+        saved = store.get_preference(PREFERENCE)
+        self.exclusion_presets = frozenset(PRESETS if saved is None else json.loads(saved))
+
     def _document_parser(self) -> DocumentParser:
         image_model = self.paths.image_model
         return DocumentParser(
@@ -272,11 +276,19 @@ class Library:
             return True
         if source_root is None:
             return False
-        return _noise_path(
-            tuple(part.casefold() for part in path.relative_to(source_root).parts), directory
-        ) or any(path.is_relative_to(excluded) for excluded in self.excluded_directories)
+        relative = tuple(part.casefold() for part in path.relative_to(source_root).parts)
+        return (
+            _noise_path(relative, directory)
+            or (
+                bool(self.exclusion_presets)
+                and exclusion_category(relative, directory) in self.exclusion_presets
+            )
+            or any(path.is_relative_to(excluded) for excluded in self.excluded_directories)
+        )
 
-    def set_excluded_directories(self, directories: Iterable[Path]) -> None:
+    def set_excluded_directories(
+        self, directories: Iterable[Path], *, presets: Iterable[str] | None = None
+    ) -> None:
         directories = tuple(sorted(set(directories)))
         sources = self.store.sources()
         for directory in directories:
@@ -290,6 +302,12 @@ class Library:
                 _require_directory(directory)
             except OSError as error:
                 raise FileAccessError(_reason(error)) from error
+        if presets is not None:
+            selected = frozenset(presets)
+            if not selected.issubset(PRESETS):
+                raise FileAccessError("排除规则无效。")
+            self.store.set_preference(PREFERENCE, json.dumps(sorted(selected)))
+            self.exclusion_presets = selected
         self.store.set_preference(_EXCLUSIONS, json.dumps(list(map(str, directories))))
         self.excluded_directories = directories
 

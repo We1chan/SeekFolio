@@ -429,6 +429,86 @@ def test_linked_exclusions_prune_existing_records_and_keep_shared_documents(
     }
 
 
+def test_linked_presets_keep_user_documents_and_chat_originals(library, tmp_path):
+    root = tmp_path / "drive"
+    unwanted = {
+        "ai": [
+            "Coding/CodexTemp/2026-01-02/chat/work/project",
+            "Codex/2026-03-04/chat/work",
+            "projects/MODEL-AGENT-20261216/Skills/references",
+            "projects/modelagent/skills",
+            "operator/local_validation/run",
+            "ascends10/op/outputs/candidate_v1",
+        ],
+        "chat": [
+            "QQ/nt_qq/nt_temp/task/tile_files",
+            "QQ/nt_qq/nt_data/Pic/2026-01/Thumb",
+            "QQ/nt_qq/nt_data/File/Thumb",
+            "QQ/nt_qq/global/nt_data/VasUpdateSystem",
+            "QQ/nt_qq/nt_data/Emoji/emoji-resource",
+        ],
+        "apps": [
+            "QQ/versions/1.0/resources",
+            "TencentMeeting/WeMeet/1.2.3.4",
+            "MAA/resource/template",
+            "test-output/browser-chrome-sample",
+        ],
+    }
+    for key, directories in unwanted.items():
+        for directory in directories:
+            folder = root / directory
+            assert library.excluded(folder, root, directory=True)
+            assert library.excluded(folder / "file.txt", root)
+            assert not library.excluded(folder / "file.txt")
+        library.set_excluded_directories([], presets=set(unwanted) - {key})
+        restored = Library(library.paths, library.store)
+        assert not restored.excluded(root / directories[0] / "file.txt", root)
+        library.set_excluded_directories([], presets=unwanted)
+    for file in [
+        "QQ/nt_qq/nt_data/Pic/2026-01/Ori/photo.jpg",
+        "QQ/nt_qq/nt_data/File/lecture.pdf",
+        "QQ/nt_qq/nt_data/Emoji/personal_emoji/Ori/art.png",
+        "xwechat_files/profile/msg/file/notes_thumb.jpg",
+        "xwechat_files/profile/msg/video/2026-09/other.jpg",
+        "xwechat_files/profile/msg/attach/image.jpg",
+        "CodexTemp/2026-10-12/chat/outputs/result.docx",
+        "course/skills/references/note.md",
+        "course/resources/images/Thumb/photo.png",
+        "course/outputs/123/answer.txt",
+        "course/work/figures.png",
+        "report/ai.txt",
+    ]:
+        assert not library.excluded(root / file, root)
+    assert library.excluded(root / "xwechat_files/user/msg/video/2026-09/a_thumb.jpg", root)
+
+
+def test_preset_changes_prune_existing_indexes_and_skip_new_events(library, tmp_path):
+    root = tmp_path / "linked"
+    unwanted = root / "model-agent" / "skills" / "test.txt"
+    wanted = root / "course.txt"
+    unwanted.parent.mkdir(parents=True)
+    unwanted.write_text("discardmarker", encoding="utf8")
+    wanted.write_text("survivormarker", encoding="utf8")
+    library.set_excluded_directories([], presets=[])
+    library.link_directory(root)
+    source = library.store.sources()[0]
+    search = Search(library)
+    query = SearchScope(source="linked")
+    assert search.find("discardmarker", "keyword", query).hits
+    assert library.import_files([unwanted]).count == 1
+    library.set_excluded_directories([], presets=["ai"])
+    library.prune_excluded(source)
+    library.update_paths(source, {unwanted}, lambda: False)
+    assert not search.find("discardmarker", "keyword", query).hits
+    assert not search.find("test.txt", "filename", query).hits
+    assert search.find("discardmarker", "keyword", SearchScope(source="managed")).hits
+    assert search.find("survivormarker", "keyword", query).hits
+    assert unwanted.read_text(encoding="utf8") == "discardmarker"
+    library.set_excluded_directories([], presets=[])
+    library.refresh()
+    assert search.find("discardmarker", "keyword", query).hits
+
+
 def test_search_folds_identical_content_within_scope_and_keeps_a_current_preview(
     library: Library, tmp_path: Path
 ) -> None:
