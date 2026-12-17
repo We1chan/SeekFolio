@@ -226,6 +226,13 @@ def common_locations() -> tuple[Path, ...]:
 
 
 def startup_command() -> str:
+    if getattr(sys, "frozen", False):
+        executable = Path(sys.executable).with_name("SeekFolio.exe")
+        if not executable.is_file():
+            raise OSError("找不到 SeekFolio 的桌面入口。")
+        return subprocess.list2cmdline(
+            [str(executable), "--tray", "--data-dir", str(AppPaths.resolve().root)]
+        )
     interpreter = Path(sys.executable).with_name("pythonw.exe")
     if not interpreter.is_file():
         raise OSError("找不到 SeekFolio 的后台 Python 入口。")
@@ -255,6 +262,25 @@ def starts_with_windows() -> bool:
         return value == startup_command()
     except OSError:
         return False
+
+
+def legacy_startup_registered() -> bool:
+    """Detect the old app's login entry without changing the user's registry."""
+    if os.name != "nt":
+        return False
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN) as key:
+            command, _ = winreg.QueryValueEx(key, "FileMind")
+    except OSError:
+        return False
+    if not isinstance(command, str):
+        return False
+    parts = command.casefold().split()
+    return "--tray" in parts and any(
+        name == "-m" and module.strip('"') == "filemind" for name, module in zip(parts, parts[1:])
+    )
 
 
 def set_startup(enabled: bool) -> None:

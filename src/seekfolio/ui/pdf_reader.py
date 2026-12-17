@@ -2,9 +2,7 @@
 
 import json
 import struct
-import sys
 from collections.abc import Sequence
-from pathlib import Path
 from time import monotonic
 
 from PySide6.QtCore import QEvent, QProcess, QSize, Qt, QTimer, Signal
@@ -20,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from seekfolio.documents import MAX_PAGES
+from seekfolio.runtime import worker_command
 from seekfolio.ui.pages import button, label
 from seekfolio.ui.theme import ChevronComboBox, line_icon
 
@@ -310,10 +309,8 @@ class PdfReader(QWidget):
                 process.deleteLater()
 
         process.errorOccurred.connect(start_failed)
-        executable = Path(sys.executable)
-        if executable.stem.lower() == "pythonw":
-            executable = executable.with_name("python.exe")
-        process.start(str(executable), ["-m", "seekfolio.pdf_render"])
+        executable, *arguments = worker_command("seekfolio.pdf_render")
+        process.start(executable, arguments)
 
     def _send_open_document(self) -> None:
         assert self.process is not None

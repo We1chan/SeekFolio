@@ -31,6 +31,9 @@ dev = [
     "python-pptx>=1,<2",
     "ruff>=0.12,<1",
 ]
+packaging = [
+    "pyinstaller==6.22.3",
+]
 
 [build-system]
 requires = ["maturin>=1.9,<2"]

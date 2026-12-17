@@ -3,7 +3,7 @@
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -51,13 +51,47 @@ pub struct VectorIndex {
     resident_bytes: usize,
 }
 
+/// Global top-k for raw queries, or a bounded shortlist per file. A long
+/// document cannot consume the passage budget of another document.
+enum Shortlist {
+    Global(usize, BinaryHeap<Candidate>),
+    PerFile(usize, HashMap<i64, BinaryHeap<Candidate>>),
+}
+
+impl Shortlist {
+    fn push(&mut self, item: Candidate) {
+        let (k, heap) = match self {
+            Self::Global(k, heap) => (*k, heap),
+            Self::PerFile(k, files) => (*k, files.entry(item.0).or_default()),
+        };
+        if heap.len() < k {
+            heap.push(item);
+        } else if let Some(mut last) = heap.peek_mut()
+            && item < *last
+        {
+            *last = item;
+        }
+    }
+
+    fn finish(self) -> Vec<Hit> {
+        let rows = match self {
+            Self::Global(_, heap) => heap.into_sorted_vec(),
+            Self::PerFile(_, files) => {
+                let mut rows: Vec<_> = files.into_values().flatten().collect();
+                rows.sort_unstable();
+                rows
+            }
+        };
+        rows.into_iter().map(|r| (r.0, r.1, r.2)).collect()
+    }
+}
+
 fn score(
-    heap: &mut BinaryHeap<Candidate>,
+    best: &mut Shortlist,
     ids: &[(i64, i64)],
     values: &[f32],
     target: &[f32],
     min: f32,
-    k: usize,
     allowed: Option<&HashSet<i64>>,
 ) {
     for (&(file, chunk), v) in ids.iter().zip(values.as_chunks::<DIM>().0) {
@@ -73,14 +107,7 @@ fn score(
         }
         let sim: f32 = parts.iter().sum();
         if sim >= min && sim.is_finite() {
-            let item = Candidate(file, chunk, sim);
-            if heap.len() < k {
-                heap.push(item);
-            } else if let Some(mut last) = heap.peek_mut()
-                && item < *last
-            {
-                *last = item;
-            }
+            best.push(Candidate(file, chunk, sim));
         }
     }
 }
@@ -143,10 +170,50 @@ impl VectorIndex {
         cancelled: Py<PyAny>,
         allowed: Option<HashSet<i64>>,
     ) -> PyResult<Vec<Hit>> {
+        self.scan(
+            py,
+            target,
+            min,
+            Shortlist::Global(k, BinaryHeap::new()),
+            cancelled,
+            allowed,
+        )
+    }
+
+    #[pyo3(signature=(target,min,depth,cancelled,allowed=None))]
+    fn rank_files(
+        &mut self,
+        py: Python<'_>,
+        target: Vec<f32>,
+        min: f32,
+        depth: usize,
+        cancelled: Py<PyAny>,
+        allowed: Option<HashSet<i64>>,
+    ) -> PyResult<Vec<Hit>> {
+        self.scan(
+            py,
+            target,
+            min,
+            Shortlist::PerFile(depth, HashMap::new()),
+            cancelled,
+            allowed,
+        )
+    }
+}
+
+impl VectorIndex {
+    fn scan(
+        &mut self,
+        py: Python<'_>,
+        target: Vec<f32>,
+        min: f32,
+        mut best: Shortlist,
+        cancelled: Py<PyAny>,
+        allowed: Option<HashSet<i64>>,
+    ) -> PyResult<Vec<Hit>> {
         if target.len() != DIM || !target.iter().all(|f| f.is_finite()) {
             return Err(PyValueError::new_err("Invalid BGE query vector"));
         }
-        let mut heap = BinaryHeap::new();
         let mut scratch = vec![];
         for block in &self.blocks {
             if cancelled.call0(py)?.is_truthy(py)? {
@@ -165,22 +232,17 @@ impl VectorIndex {
                     }
                 };
                 score(
-                    &mut heap,
+                    &mut best,
                     &block.ids,
                     values,
                     &target,
                     min,
-                    k,
                     allowed.as_ref(),
                 );
                 Ok(())
             })?;
         }
-        Ok(heap
-            .into_sorted_vec()
-            .into_iter()
-            .map(|r| (r.0, r.1, r.2))
-            .collect())
+        Ok(py.detach(move || best.finish()))
     }
 }
 
@@ -189,14 +251,21 @@ mod tests {
     use super::*;
     #[test]
     fn topk_is_stable_across_blocks() {
-        let mut heap = BinaryHeap::new();
+        let mut heap = Shortlist::Global(2, BinaryHeap::new());
         let target = vec![1.; DIM];
         for id in [3, 2, 1] {
-            score(&mut heap, &[(9, id)], &target, &target, 0.5, 2, None);
+            score(&mut heap, &[(9, id)], &target, &target, 0.5, None);
         }
-        assert_eq!(
-            heap.into_sorted_vec(),
-            vec![Candidate(9, 1, 512.), Candidate(9, 2, 512.)]
-        );
+        assert_eq!(heap.finish(), vec![(9, 1, 512.), (9, 2, 512.)]);
+    }
+
+    #[test]
+    fn per_file_keeps_other_documents_and_breaks_ties_by_chunk() {
+        let mut best = Shortlist::PerFile(2, HashMap::new());
+        for id in [4, 3, 2, 1] {
+            best.push(Candidate(9, id, 0.75));
+        }
+        best.push(Candidate(8, 5, 0.5));
+        assert_eq!(best.finish(), vec![(9, 1, 0.75), (9, 2, 0.75), (8, 5, 0.5)]);
     }
 }

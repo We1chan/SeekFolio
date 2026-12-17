@@ -1,4 +1,4 @@
-"""Measure file-level retrieval on the synthetic P0 corpus."""
+"""Measure file-level retrieval on a selected synthetic corpus."""
 
 import argparse
 import json
@@ -46,10 +46,26 @@ def evaluate(search: Search, mode: SearchMode, queries: list, file_count: int) -
 
     ranks = [record["rank"] for record in answered]
     return {
-        "hit_at_5": sum(rank is not None and rank <= 5 for rank in ranks) / len(ranks),
-        "mrr": sum(1 / rank if rank is not None else 0 for rank in ranks) / len(ranks),
-        "latency_p50_ms": statistics.median(latencies),
-        "latency_p95_ms": statistics.quantiles(latencies, n=100, method="inclusive")[94],
+        "hit_at_1": sum(rank == 1 for rank in ranks) / len(ranks) if ranks else None,
+        "hit_at_5": (
+            sum(rank is not None and rank <= 5 for rank in ranks) / len(ranks) if ranks else None
+        ),
+        "mrr": sum(1 / rank if rank is not None else 0 for rank in ranks) / len(ranks)
+        if ranks
+        else None,
+        "no_answer_returned_rate": (
+            sum(record["returned"] > 0 for record in unanswerable) / len(unanswerable)
+            if unanswerable
+            else None
+        ),
+        "latency_p50_ms": statistics.median(latencies) if latencies else None,
+        "latency_p95_ms": (
+            statistics.quantiles(latencies, n=100, method="inclusive")[94]
+            if len(latencies) > 1
+            else latencies[0]
+            if latencies
+            else None
+        ),
         "first_query_ms": cold_ms,
         "answered": answered,
         "unanswerable": unanswerable,
@@ -58,12 +74,26 @@ def evaluate(search: Search, mode: SearchMode, queries: list, file_count: int) -
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--corpus", type=Path, default=Path(__file__).with_name("corpus.json"))
     parser.add_argument("--model", type=Path, default=AppPaths.resolve().model)
     parser.add_argument("--output", type=Path, default=Path("data/evaluation.json"))
+    parser.add_argument("--scratch-root", type=Path, help="评测用的隔离临时目录")
     args = parser.parse_args()
-    corpus = json.loads(Path(__file__).with_name("corpus.json").read_text(encoding="utf-8"))
+    corpus = json.loads(args.corpus.read_text(encoding="utf-8"))
     documents, queries = corpus["documents"], corpus["queries"]
+    names = [name for name, _, _ in documents]
+    if (
+        not documents
+        or not queries
+        or len(names) != len(set(names))
+        or any(Path(name).name != name or name in {".", ".."} for name in names)
+        or any(not paragraphs for _, _, paragraphs in documents)
+        or any(set(expected) - set(names) for _, expected in queries)
+    ):
+        raise ValueError("Invalid synthetic corpus: check document names, contents and labels")
     report = {
+        "corpus": args.corpus.name,
+        "corpus_description": corpus.get("description", ""),
         "files": len(documents),
         "queries": len(queries),
         "environment": {
@@ -74,7 +104,7 @@ def main() -> None:
         "model": {"id": MODEL_ID, "sha256": MODEL_SHA256} if args.model.is_file() else None,
         "modes": {},
     }
-    temporary = checkout_data_dir() / "tmp"
+    temporary = args.scratch_root or checkout_data_dir() / "tmp"
     temporary.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="seekfolio-eval-", dir=temporary) as directory:
         root = Path(directory)
@@ -112,8 +142,15 @@ def main() -> None:
         if "skipped" in metrics:
             print(f"{mode}: skipped")
         else:
+
+            def display(value):
+                return "n/a" if value is None else f"{value:.3f}"
+
             print(
-                f"{mode}: Hit@5={metrics['hit_at_5']:.3f}, MRR={metrics['mrr']:.3f}, p95={metrics['latency_p95_ms']:.1f} ms"
+                f"{mode}: Hit@1={display(metrics['hit_at_1'])}, "
+                f"Hit@5={display(metrics['hit_at_5'])}, MRR={display(metrics['mrr'])}, "
+                f"no-answer returned={display(metrics['no_answer_returned_rate'])}, "
+                f"p95={display(metrics['latency_p95_ms'])} ms"
             )
 
 

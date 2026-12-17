@@ -11,6 +11,7 @@ class SearchScope:
     content_only: bool = False
     source_id: int | None = None
     extensions: tuple[str, ...] = ()
+    content_hash: str | None = None
     tag: str = ""
     min_size: int | None = None
     max_size: int | None = None
@@ -38,6 +39,9 @@ class SearchScope:
         if self.source_id is not None:
             conditions.append("f.source_id = ?")
             parameters.append(self.source_id)
+        if self.content_hash is not None:
+            conditions.extend(("f.sha256 = ?", "f.size > 0"))
+            parameters.append(self.content_hash)
         if self.file_ids is not None:
             if self.file_ids:
                 conditions.append(f"f.id IN ({','.join('?' for _ in self.file_ids)})")

@@ -1,8 +1,9 @@
-"""Build synthetic documents in the five supported formats."""
+"""Build synthetic documents in the supported evaluation formats."""
 
 from pathlib import Path
 
 from docx import Document
+from PIL import Image, ImageDraw, ImageFont
 from pptx import Presentation
 from pptx.util import Inches
 from pypdf import PdfWriter
@@ -41,7 +42,13 @@ def write_pdf(path: Path, pages: list[str]) -> None:
 
 
 def write_sample(path: Path, title: str, paragraphs: list[str]) -> None:
-    if path.suffix == ".pdf":
+    if path.suffix == ".png":
+        image = Image.new("RGB", (1100, 450), "white")
+        ImageDraw.Draw(image).text(
+            (75, 130), paragraphs[0], font=ImageFont.load_default(size=76), fill="black"
+        )
+        image.save(path, format="PNG")
+    elif path.suffix == ".pdf":
         write_pdf(path, [f"{title}\n{paragraphs[0]}", *paragraphs[1:]])
     elif path.suffix == ".docx":
         doc = Document()

@@ -14,7 +14,7 @@ from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
 from seekfolio._core import Scheduler
-from seekfolio.documents import EXTENSIONS, file_extension
+from seekfolio.documents import EXTENSIONS, DocumentParser, file_extension
 from seekfolio.embeddings import ModelError, SemanticIndex
 from seekfolio.library import Library
 from seekfolio.neural import Encoder
@@ -62,7 +62,10 @@ class ContinuousIndex:
     def __init__(self, library: Library, semantic: SemanticIndex | None = None) -> None:
         self.library = library
         self.store = library.store
-        self.semantic = semantic or SemanticIndex(library.paths.model, self.store)
+        if semantic is None:
+            model, notice, _ = library.paths.model_selection()
+            semantic = SemanticIndex(model, self.store, source_notice=notice)
+        self.semantic = semantic
         self._closing = Event()
         self._paused = Event()
         if self.store.get_preference("pause_monitoring") == "1":
@@ -78,6 +81,7 @@ class ContinuousIndex:
         self._jobs: dict[tuple[int, bool], Generator[None, None, bool]] = {}
         self._scheduler = Scheduler()
         self._warnings: set[int] = set()
+        self._parser: DocumentParser | None = None
         self._source_roots: tuple[tuple[Path, int], ...] = ()
         self._observer = Observer(timeout=0.5)
         self._watches = {}
@@ -85,7 +89,7 @@ class ContinuousIndex:
         self._vector_thread = Thread(
             target=self._run_embeddings, name="SeekFolio embeddings", daemon=True
         )
-        self.visual = Encoder(self.library.paths.model.parent, "clip")
+        self.visual = Encoder(self.library.paths.local_model.parent, "clip")
         self._visual_thread = Thread(target=self._run_visual, name="SeekFolio CLIP", daemon=True)
         self.error = ""
 
@@ -109,6 +113,7 @@ class ContinuousIndex:
         for job in self._jobs.values():
             job.close()
         self._jobs.clear()
+        self._close_parser()
         self._vector_thread.join()
         self._visual_thread.join()
         self._observer.stop()
@@ -187,6 +192,11 @@ class ContinuousIndex:
 
     def _cancelled(self) -> bool:
         return self._closing.is_set() or self.paused or self._foreground.is_set()
+
+    def _close_parser(self) -> None:
+        if self._parser is not None:
+            parser, self._parser = self._parser, None
+            parser.close()
 
     def _drain(self) -> tuple[set[int], dict[int, set[Path]]]:
         with self._events:
@@ -299,13 +309,17 @@ class ContinuousIndex:
                 if self._cancelled():
                     break
                 if source.id in scanned and source.status in {"indexing", "failed"}:
+                    if self._parser is None:
+                        self._parser = self.library._document_parser()
                     self._warnings.discard(source.id)
                     for images in (False, True):
                         key = (source.id, images)
                         previous = self._jobs.pop(key, None)
                         if previous is not None:
                             previous.close()
-                        self._jobs[key] = self.library.index_registered(source, images=images)
+                        self._jobs[key] = self.library.index_registered(
+                            source, self._parser, images=images
+                        )
         for source_id in trees - {source.id for source in scans}:
             if source_id in ids:
                 self.mark_tree(source_id)
@@ -319,7 +333,7 @@ class ContinuousIndex:
                 return
             key = self._scheduler.next_job(list(self._jobs))
             if key is None:
-                return
+                break
             try:
                 next(self._jobs[key])
             except StopIteration as done:
@@ -336,3 +350,12 @@ class ContinuousIndex:
                         " 部分文件在索引时移除，等待复查。" if warning else ""
                     )
                     self.store.update_source(source_id, "failed" if warning else "ready", reason)
+            except BaseException:
+                for pending in list(self._jobs):
+                    if pending[0] == key[0]:
+                        self._jobs.pop(pending).close()
+                if not self._jobs:
+                    self._close_parser()
+                raise
+        if not self._jobs:
+            self._close_parser()

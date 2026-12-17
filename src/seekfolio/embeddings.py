@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 
 from seekfolio._core import VectorIndex
 from seekfolio.model_files import ModelError, install_model_file, verified_bytes
-from seekfolio.storage import LocalStore, SearchScope
+from seekfolio.storage import FileRecord, LocalStore, SearchScope
 from seekfolio.text_index import MAX_MODEL_TOKENS, bge_tokenizer
 
 if TYPE_CHECKING:
@@ -125,12 +125,13 @@ class BgeModel:
 
 
 class SemanticIndex:
-    def __init__(self, path: Path, store: LocalStore) -> None:
+    def __init__(self, path: Path, store: LocalStore, *, source_notice: str = "") -> None:
         self.path = path
         self.store = store
         self.model: BgeModel | None = None
         self.signature: tuple[int, int, int] | None = None
         self.error = ""
+        self.source_notice = source_notice
         self._load_lock = Lock()
         self._vector_lock = Lock()
         self._index: VectorIndex | None = None
@@ -143,9 +144,11 @@ class SemanticIndex:
         if self.error:
             return f"{_DISABLED} · {self.error}"
         if self.model is None:
-            return "已找到本地 BGE 权重 · 检索时加载"
+            status = "已找到本地 BGE 权重 · 检索时加载"
+            return f"{status} · {self.source_notice}" if self.source_notice else status
         backend = "GPU (DirectML)" if self.uses_gpu else "CPU"
-        return f"已启用 · BGE Small · {backend}"
+        status = f"已启用 · BGE Small · {backend}"
+        return f"{status} · {self.source_notice}" if self.source_notice else status
 
     @property
     def uses_gpu(self) -> bool:
@@ -186,11 +189,26 @@ class SemanticIndex:
         cancelled: Callable[[], bool],
         *,
         populate: bool = True,
+        passages_per_file: int = 1,
+        current: Callable[[FileRecord], bool] | None = None,
+        scores: dict[int, float] | None = None,
+        content_keys: dict[int, str | int] | None = None,
+        use_cache: bool = True,
+        min_cosine: float = MIN_COSINE,
     ) -> list[tuple[int, int]]:
         return [
             (file_id, chunk_id)
             for file_id, chunk_id, _ in self.rank_scored(
-                query, scope, cancelled, populate=populate, min_cosine=MIN_COSINE
+                query,
+                scope,
+                cancelled,
+                populate=populate,
+                passages_per_file=passages_per_file,
+                current=current,
+                scores=scores,
+                content_keys=content_keys,
+                use_cache=use_cache,
+                min_cosine=min_cosine,
             )
         ]
 
@@ -201,6 +219,11 @@ class SemanticIndex:
         cancelled: Callable[[], bool],
         *,
         populate: bool = True,
+        passages_per_file: int = 1,
+        current: Callable[[FileRecord], bool] | None = None,
+        scores: dict[int, float] | None = None,
+        content_keys: dict[int, str | int] | None = None,
+        use_cache: bool = True,
         min_cosine: float = MIN_COSINE,
     ) -> list[tuple[int, int, float]]:
         model = self._load()
@@ -212,25 +235,71 @@ class SemanticIndex:
         target = self._embed(model, [_QUERY_PREFIX + query])[0]
         try:
             with self._vector_lock:
-                broad = scope.file_ids is None and (
-                    self._index is not None
-                    or scope in (SearchScope(), SearchScope(content_only=True))
+                broad = (
+                    use_cache
+                    and scope.file_ids is None
+                    and scope.content_hash is None
+                    and (
+                        self._index is not None
+                        or scope in (SearchScope(), SearchScope(content_only=True))
+                    )
                 )
-                index = self._load_index(SearchScope() if broad else scope, cancelled)
+                index = self._load_index(
+                    SearchScope() if broad else scope, cancelled, use_cache=use_cache
+                )
                 if index is None or cancelled():
                     return []
                 # Apply the allowlist before top-k selection even for a hot index.
                 allowed = self.store.scoped_ids(scope) if broad and scope != SearchScope() else None
-                rows = index.rank(target.tolist(), min_cosine, RANK_LIMIT, cancelled, allowed)
+                rows = index.rank_files(
+                    target.tolist(), min_cosine, passages_per_file, cancelled, allowed
+                )
         except (OSError, ValueError) as exc:
             raise ModelError("本地向量缓存无法读取，请检查磁盘空间或重建索引。") from exc
         self.error = ""
-        return [] if cancelled() else rows
+        # Rust returns the best passages per file in score order. Collapse
+        # identical copies only after checking that the representative is live.
+        winners = {}
+        keys = {}
+        ranked = []
+        for start in range(0, len(rows), RANK_BATCH):
+            if cancelled():
+                return []
+            batch = rows[start : start + RANK_BATCH]
+            unseen = {fid for fid, _, _ in batch if fid not in keys}
+            if current is not None and unseen and len(winners) < RANK_LIMIT:
+                records = self.store.files_by_id(unseen)
+            else:
+                records = {}
+            for fid, cid, value in batch:
+                if fid not in keys:
+                    if len(winners) >= RANK_LIMIT:
+                        continue
+                    file = records.get(fid)
+                    key = file.sha256 if file and file.size and file.sha256 else fid
+                    if key in winners or (current is not None and (not file or not current(file))):
+                        keys[fid] = None
+                        continue
+                    keys[fid] = key
+                    winners[key] = fid
+                    if content_keys is not None:
+                        content_keys[fid] = key
+                if keys[fid] is not None:
+                    ranked.append((fid, cid, value))
+                    if scores is not None:
+                        scores[cid] = value
+                if len(ranked) == RANK_LIMIT * passages_per_file:
+                    break
+            if len(ranked) == RANK_LIMIT * passages_per_file:
+                break
+        return [] if cancelled() else ranked
 
-    def _load_index(self, scope: SearchScope, cancelled: Callable[[], bool]) -> VectorIndex | None:
+    def _load_index(
+        self, scope: SearchScope, cancelled: Callable[[], bool], *, use_cache: bool = True
+    ) -> VectorIndex | None:
         # Narrow searches never evict the full-library index. Scope-specific rows
         # are read by file id, so tag, date, size and source changes apply immediately.
-        reusable = scope == SearchScope()
+        reusable = use_cache and scope == SearchScope()
         rev = self.store.vector_revision
         cached = self._index if reusable else None
         delta = None
@@ -252,7 +321,9 @@ class SemanticIndex:
                 VECTOR_CACHE_BYTES if reusable else 32 * 1024**2,
             )
         )
-        with closing(self.store.embeddings(READ_FINGERPRINTS, scope, chunk_ids=delta)) as rows:
+        with closing(
+            self.store.embeddings(READ_FINGERPRINTS, scope, chunk_ids=delta, cancelled=cancelled)
+        ) as rows:
             while not cancelled() and (batch := list(islice(rows, RANK_BATCH))):
                 index.append([(f, c) for f, c, _ in batch], b"".join(row[2] for row in batch))
         if cancelled():

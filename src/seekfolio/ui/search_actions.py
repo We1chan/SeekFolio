@@ -1,6 +1,7 @@
 """Desktop search, document tools and cancellation of obsolete requests."""
 
 from dataclasses import replace
+from threading import Event
 
 from PySide6.QtWidgets import QInputDialog
 
@@ -66,27 +67,35 @@ class SearchActions:
 
     def _show_evidence(self, request, answer):
         if request == self._search_id and self._active_query and not self.closing:
-            self.search_page.show_answer(answer)
+            self._display_result(answer, partial=True)
 
     def _cancel_search(self, notify=False):
         self._search_id += 1
         self._pending_search = None
+        self._display_result = None
         self._active_query = ""
         for task in self.search_tasks:
-            task.requestInterruption()
+            task.interrupt()
         self.search_page.cancel.hide()
+        self.cancel_search.setEnabled(False)
         if notify:
-            self.search_page.note.setText("已取消。")
+            message = self._cancel_notice or "已取消检索或问答。"
+            note = self.search_page.note
+            previous = note.text() if note.text().startswith("上一轮结果") else ""
+            note.setText(f"{previous}\n{message}" if previous else message)
+            self.statusBar().showMessage(message, 8000)
 
     def _launch_search(self):
-        # A new query may run while an interrupted HTTP call winds down.
+        # A new query may run while an interrupted request winds down.
         if self._pending_search is None or len(self.search_tasks) >= 2 or self.closing:
             return
-        operation, completed = self._pending_search
+        operation, completed, cancel_event = self._pending_search
         self._pending_search = None
-        task = Task(self, operation, completed)
+        task = Task(self, operation, completed, cancel_event)
         task.request_id = self._search_id
         self.search_tasks.add(task)
+        if not self._busy_states:
+            self._set_search_busy(True)
         task.finished.connect(self._search_done)
         task.start()
 
@@ -94,13 +103,13 @@ class SearchActions:
         task = self.sender()
         task.wait()
         self.search_tasks.discard(task)
-        if (
-            not task.isInterruptionRequested()
-            and not self.closing
-            and task.request_id == self._search_id
-        ):
+        if not self.closing and task.request_id == self._search_id:
             self._active_query = ""
+            self._display_result = None
             self.search_page.cancel.hide()
+            self.cancel_search.setEnabled(False)
+            self.statusBar().clearMessage()
+            self.settings_page.model_status.setText(self.search.semantic.status)
             if task.error:
                 self.search_page.note.setText(task.error)
             elif task.result is not None:
@@ -108,19 +117,24 @@ class SearchActions:
         task.deleteLater()
         if self.closing:
             self.close()
-        else:
-            self._launch_search()
+            return
+        self._launch_search()
+        if not self.search_tasks:
+            self._set_search_busy(False)
+            self.cancel_search.hide()
+            self.statusBar().setVisible(bool(self.statusBar().currentMessage()))
+            self._start_catalog_task()
 
     def _search_scope_changed(self) -> None:
         page = self.search_page
         self._conversation = None
-        if page.last_search is not None:
-            self._search(False, query=page.last_search.query)
-        elif self._active_query:
+        if self._active_query:
             if self._active_ask:
                 self._cancel_search(True)
             else:
                 self._search(False, query=self._active_query)
+        elif page.last_search is not None:
+            self._search(False, query=page.last_search.query)
 
     def _search(
         self,
@@ -135,27 +149,40 @@ class SearchActions:
         if self.closing:
             return
         page = self.search_page
-        query = (page.query.text() if query is None else query).strip()
+        if self.task is not None:
+            self.statusBar().showMessage("当前操作尚未结束，请先取消或等待完成。", 5000)
+            return
+        input_at_start = page.query.text().strip()
+        query = (input_at_start if query is None else query).strip()
         if not query:
             page.query.setFocus()
             return
         self._cancel_search()
-        if self.pages.currentWidget() is page:
-            self._reset_detail()
         selected = page.results.currentRow() if limit > 30 else 0
         scroll = page.results.verticalScrollBar().value() if limit > 30 else 0
-        page.clear_results(keep_saved_search=ask)
-        page.shown_limit = limit
         mode, scope = page.filters()
         sort = page.sort.currentIndex()
+        message = "正在核对证据…" if ask else "正在检索…"
+        if page.last_search is not None or page.results.count() or page.answer.toPlainText():
+            self._mark_previous_search()
+        else:
+            page.note.setText(message)
         page.cancel.show()
-        page.note.setText("正在核对证据…" if ask else "正在检索…")
+        self.cancel_search.setEnabled(True)
+        self.cancel_search.show()
+        self.statusBar().showMessage(message)
         self._active_query = query
         self._active_ask = ask
         remote = self.remote if self.settings_page.remote.isChecked() else None
         if self.settings_page.local.isChecked():
             remote = RemoteSettings.local()
+        self._cancel_notice = (
+            "已取消等待，已发送的远程请求可能仍在处理。"
+            if ask and remote and self.settings_page.remote.isChecked()
+            else ""
+        )
         request = self._search_id
+        cancel_event = Event()
 
         def evidence(result):
             self.evidence_ready.emit(request, result)
@@ -173,7 +200,9 @@ class SearchActions:
                 return None
             if ask:
                 if study:
-                    return self.questions.study(study, scope, remote, stop, evidence)
+                    return self.questions.study(
+                        study, scope, remote, stop, evidence, cancel_event=cancel_event
+                    )
                 return self.questions.ask(
                     query,
                     mode,
@@ -183,6 +212,7 @@ class SearchActions:
                     wait_for_vectors=wait,
                     on_evidence=evidence,
                     history=history,
+                    cancel_event=cancel_event,
                 )
             if within_file:
                 return self.search.find_in_file(query, scope, limit + 1, stop)
@@ -196,13 +226,22 @@ class SearchActions:
                 wait_for_vectors=wait,
             )
 
-        def show(result):
-            if page.filters() != (mode, scope):
+        def show(result, *, partial=False):
+            if page.query.text().strip() != input_at_start or page.filters() != (mode, scope):
+                if not partial:
+                    self.statusBar().showMessage("检索条件已改变，请重新检索。", 5000)
+                    if page.note.text() == message:
+                        page.note.setText("检索条件已改变，请重新检索。")
                 return
+            if self.pages.currentWidget() is page:
+                self._reset_detail()
+            self._displayed_search_context = (query, mode, scope)
             if ask:
-                self._conversation = (scope, (*history, query[:400])[-3:])
+                if not partial:
+                    self._conversation = (scope, (*history, query[:400])[-3:])
                 page.show_answer(result)
             else:
+                page.shown_limit = limit
                 page.show_search(
                     replace(result, hits=result.hits[:limit], has_more=len(result.hits) > limit),
                     query,
@@ -212,5 +251,6 @@ class SearchActions:
                 if scroll:
                     page.results.verticalScrollBar().setValue(scroll)
 
-        self._pending_search = (run, show)
+        self._display_result = show
+        self._pending_search = (run, show, cancel_event)
         self._launch_search()

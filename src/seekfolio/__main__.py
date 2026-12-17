@@ -9,6 +9,7 @@ import sys
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import TextIO
 
 from PySide6.QtCore import QEvent, QEventLoop, QLockFile, QTimer
 from PySide6.QtGui import QFont
@@ -16,7 +17,12 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from seekfolio import __version__
-from seekfolio.config import AppPaths, LegacyDatabaseInUse
+from seekfolio.config import (
+    AppPaths,
+    LegacyDatabaseInUse,
+    LibraryConflictError,
+    check_default_library,
+)
 from seekfolio.embeddings import install_model
 from seekfolio.image_labels import install_image_model
 from seekfolio.library import FileAccessError, Library
@@ -24,6 +30,16 @@ from seekfolio.model_files import ModelError
 from seekfolio.storage import LocalStore, StorageStatus, UnsupportedSchemaError
 from seekfolio.ui.window import MainWindow
 from seekfolio.windows import common_locations, replace_legacy_startup, set_startup
+
+
+def _print_console(value: object, *, stream: TextIO | None = None) -> None:
+    stream = stream if stream is not None else sys.stdout
+    try:
+        print(value, file=stream)
+    except UnicodeEncodeError:
+        encoding = stream.encoding or "ascii"
+        escaped = str(value).encode(encoding, errors="backslashreplace").decode(encoding)
+        print(escaped, file=stream)
 
 
 def _activate_existing(name: str) -> bool:
@@ -78,7 +94,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.data_dir is not None:
             parser.error("Windows 登录启动使用默认资料库，不能同时指定 --data-dir。")
         try:
+            if args.enable_startup:
+                check_default_library()
             set_startup(args.enable_startup)
+        except LibraryConflictError as error:
+            return report_startup_error(None, str(error))
         except OSError as error:
             return report_startup_error(None, str(error))
         return 0
@@ -87,33 +107,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         from seekfolio.neural import install
 
         try:
-            install(AppPaths.resolve(args.data_dir).model.parent, args.install_extra)
+            if args.data_dir is None:
+                check_default_library()
+            install(AppPaths.resolve(args.data_dir).local_model.parent, args.install_extra)
+        except LibraryConflictError as error:
+            return report_startup_error(None, str(error))
         except (OSError, ModelError) as exc:
             return report_startup_error(None, f"模型安装失败：{exc}")
-        print(f"{args.install_extra} 已就绪")
+        _print_console(f"{args.install_extra} 已就绪")
         return 0
 
     if args.install_model or args.install_image_model:
         name = "本地图片分类模型" if args.install_image_model else "本地 BGE 权重"
         try:
+            if args.data_dir is None:
+                check_default_library()
             paths = AppPaths.resolve(args.data_dir)
             if args.install_image_model:
-                install_image_model(paths.image_model)
-                model = paths.image_model
+                install_image_model(paths.local_image_model)
+                model = paths.local_image_model
             else:
-                install_model(paths.model)
-                model = paths.model
+                install_model(paths.local_model)
+                model = paths.local_model
+        except LibraryConflictError as error:
+            return report_startup_error(None, str(error))
         except (OSError, ModelError) as error:
             return report_startup_error(None, f"无法安装{name}。{error}")
-        print(f"{name}已就绪：{model}")
+        _print_console(f"{name}已就绪：{model}")
         return 0
-
-    try:
-        paths = AppPaths.resolve(args.data_dir)
-        paths.use_local_temp()
-        paths.prepare()
-    except OSError:
-        return report_startup_error(None, "无法创建数据目录。请检查路径和写入权限。")
 
     app = None
     if not args.check and not args.add_common_locations:
@@ -125,7 +146,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         font.setFamilies(["Inter", "Microsoft YaHei UI", "Segoe UI"])
         app.setFont(font)
 
+    try:
+        if args.data_dir is None:
+            check_default_library()
+        paths = AppPaths.resolve(args.data_dir)
+        paths.use_local_temp()
+        paths.prepare()
+    except LibraryConflictError as error:
+        return report_startup_error(app, str(error))
+    except OSError:
+        return report_startup_error(app, "无法创建数据目录。请检查路径和写入权限。")
+
     server = None
+    lock = None
+    legacy_lock = None
     window = None
     show_when_ready = not args.tray
 
@@ -154,6 +188,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     def startup_error(message: str) -> int:
         if server is not None:
             server.close()
+        if legacy_lock is not None:
+            legacy_lock.unlock()
+        if lock is not None:
+            lock.unlock()
         return report_startup_error(app, message)
 
     try:
@@ -161,15 +199,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             "seekfolio-"
             + hashlib.sha256(str(paths.root).casefold().encode("utf-8")).hexdigest()[:24]
         )
-        if app is not None or args.add_common_locations:
-            lock = QLockFile(str(paths.root / "seekfolio.lock"))
-            lock.setStaleLockTime(0)
-            if not lock.tryLock(0):
-                if app is not None and (args.tray or _activate_existing(channel)):
-                    return 0
-                return report_startup_error(
-                    app, "无法锁定此数据目录。请检查是否已有 SeekFolio 窗口正在使用它。"
-                )
+        lock = QLockFile(str(paths.root / "seekfolio.lock"))
+        lock.setStaleLockTime(0)
+        if not lock.tryLock(0):
+            if app is not None and (args.tray or _activate_existing(channel)):
+                return 0
+            return report_startup_error(
+                app, "无法锁定此数据目录。请检查是否已有 SeekFolio 窗口正在使用它。"
+            )
+        legacy_lock = QLockFile(str(paths.root / "filemind.lock"))
+        legacy_lock.setStaleLockTime(0)
+        if not legacy_lock.tryLock(0):
+            return startup_error("无法锁定此数据目录。请先退出正在使用该目录的 FileMind。")
         if app is not None:
             server = QLocalServer()
             server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
@@ -183,10 +224,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             library = Library(paths, store)
             folders = common_locations()
             if not folders:
-                return report_startup_error(None, "未找到可关联的文档、下载或 D 盘。")
+                return startup_error("未找到可关联的文档、下载或 D 盘。")
             for folder in folders:
                 library.register_directory(folder)
-                print(folder)
+                _print_console(folder)
+            legacy_lock.unlock()
             lock.unlock()
             return 0
         if app is None:
@@ -201,6 +243,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     indent=2,
                 )
             )
+            legacy_lock.unlock()
+            lock.unlock()
             return 0 if status.fts5_available else 1
         startup_allowed = paths.root == AppPaths.resolve().root and sys.platform == "win32"
         if startup_allowed:
@@ -215,6 +259,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return startup_error(str(error))
     except FileAccessError as error:
         return startup_error(str(error))
+    except LibraryConflictError as error:
+        return startup_error(str(error))
     except (OSError, sqlite3.Error):
         return startup_error("无法打开本地存储。请检查数据目录和数据库文件。")
 
@@ -228,13 +274,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     server.close()
     window.deleteLater()
     app.sendPostedEvents(window, QEvent.Type.DeferredDelete)
+    legacy_lock.unlock()
     lock.unlock()
     return result
 
 
 def report_startup_error(app: QApplication | None, message: str) -> int:
     if app is None:
-        print(message, file=sys.stderr)
+        _print_console(message, stream=sys.stderr)
     else:
         QMessageBox.critical(None, "SeekFolio 无法启动", message)
     return 1

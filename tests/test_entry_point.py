@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import sqlite3
@@ -9,10 +10,28 @@ from pathlib import Path
 from time import monotonic, sleep
 
 import pytest
+from PySide6.QtCore import QLockFile
 
 from seekfolio import __version__, windows
 from seekfolio.config import LEGACY_DATABASE, AppPaths, LegacyDatabaseInUse
 from seekfolio.storage import SCHEMA_VERSION, LocalStore
+
+
+def test_console_messages_survive_non_chinese_encoding(tmp_path: Path, monkeypatch) -> None:
+    from seekfolio import __main__ as entry
+
+    output = io.BytesIO()
+    errors = io.BytesIO()
+    stdout = io.TextIOWrapper(output, encoding="cp1252", write_through=True)
+    stderr = io.TextIOWrapper(errors, encoding="cp1252", write_through=True)
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(sys, "stderr", stderr)
+    monkeypatch.setattr(entry, "install_model", lambda _: None)
+
+    assert entry.main(["--install-model", "--data-dir", str(tmp_path)]) == 0
+    assert entry.report_startup_error(None, "无法启动") == 1
+    assert b"\\u" in output.getvalue()
+    assert b"\\u" in errors.getvalue()
 
 
 def test_startup_check_reports_initialized_local_database(tmp_path: Path) -> None:
@@ -174,6 +193,9 @@ raise SystemExit(entry.main(args))
                 sleep(0.025)
             assert (tmp_path / "opening").exists()
 
+            old_lock = QLockFile(str(tmp_path / "library" / "filemind.lock"))
+            assert not old_lock.tryLock(0)
+
             second = subprocess.run(
                 [*command, "secondary"], capture_output=True, timeout=12, env=env
             )
@@ -185,6 +207,7 @@ raise SystemExit(entry.main(args))
             assert primary.returncode == 0, errors.decode("utf-8", errors="replace")
             assert (tmp_path / "revealed").read_text(encoding="ascii") == "True"
             assert not (tmp_path / "library" / "seekfolio.lock").exists()
+            assert not (tmp_path / "library" / "filemind.lock").exists()
         finally:
             if primary.poll() is None:
                 primary.kill()

@@ -1,9 +1,15 @@
+import json
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
+from dataclasses import replace
+from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
+from time import monotonic, sleep
 
 import pytest
 from PIL import Image
@@ -22,14 +28,18 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSystemTrayIcon,
+    QWidget,
 )
 
 from seekfolio.config import AppPaths
+from seekfolio.library import FileAccessError
+from seekfolio.qa import Answer
+from seekfolio.search import SearchResult
 from seekfolio.storage import LocalStore
 from seekfolio.ui.organization import TagDialog
-from seekfolio.ui.pages import PAGE_COUNT_ROLE
+from seekfolio.ui.pages import PAGE_COUNT_ROLE, ROLE
 from seekfolio.ui.tray import TrayMenu
-from seekfolio.ui.window import MainWindow
+from seekfolio.ui.window import MainWindow, Task
 
 
 @pytest.fixture(scope="module")
@@ -140,6 +150,545 @@ def close_window(window: MainWindow) -> None:
     wait_for_task(window)
     window.deleteLater()
     QApplication.sendPostedEvents(window, QEvent.Type.DeferredDelete)
+
+
+def test_cancellation_before_thread_start_is_visible_to_the_operation(app: QApplication) -> None:
+    parent = QWidget()
+    task = Task(parent, lambda stopped: stopped(), lambda _: None)
+    try:
+        task.interrupt()
+        task.start()
+        assert task.wait(5000)
+        assert task.result is True
+    finally:
+        task.wait()
+        task.deleteLater()
+        parent.deleteLater()
+
+
+@pytest.mark.parametrize("ask", [False, True], ids=["search", "question"])
+def test_search_or_question_can_be_cancelled_without_showing_a_late_result(
+    app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ask: bool
+) -> None:
+    started, release = Event(), Event()
+    saw_cancel = []
+    paths = AppPaths.resolve(tmp_path / "app")
+    paths.prepare()
+    store = LocalStore(paths.database)
+    window = MainWindow(paths, store, store.initialize())
+    window.show()
+    try:
+        wait_for_task(window)
+        note = tmp_path / "previous.txt"
+        note.write_text("Existing file", encoding="utf-8")
+        window.library.import_files([note])
+        window.library_page.show_files(store.files(), store.counts(), 0)
+
+        def delayed(*args, **kwargs):
+            cancelled = args[4] if ask else kwargs["cancelled"]
+            started.set()
+            assert release.wait(5)
+            saw_cancel.append(cancelled())
+            return (
+                Answer("old answer", (), "old result")
+                if ask
+                else SearchResult((), "keyword", "old result")
+            )
+
+        monkeypatch.setattr(
+            window.questions if ask else window.search, "ask" if ask else "find", delayed
+        )
+        window.navigation.setCurrentRow(1)
+        window.search_page.query.setText("first question")
+        window.search_page.show_search(SearchResult((), "keyword", "previous result"))
+        window._search(ask)
+        assert started.wait(5)
+        cancel = window.findChild(QPushButton, "CancelSearchTask")
+        assert cancel is not None and cancel.isVisible() and cancel.isEnabled()
+        assert window.library_page.files.isEnabled()
+        assert window.settings_page.tasks.isEnabled()
+        assert not window.library_page.import_button.isEnabled()
+        assert "上一轮" in window.search_page.note.text()
+        assert "previous result" in window.search_page.note.text()
+        window.navigation.setCurrentRow(0)
+        assert window.navigation.currentRow() == 0
+        window.library_page.files.setCurrentRow(0)
+        assert not window.library_page.preview_button.isEnabled()
+        window.statusBar().clearMessage()
+        assert cancel.isVisible()
+        QTest.mouseClick(cancel, Qt.MouseButton.LeftButton)
+        assert not cancel.isEnabled()
+        release.set()
+        wait_for_task(window)
+        assert saw_cancel == [True]
+        assert "old result" not in window.search_page.note.text()
+        assert "old answer" not in window.search_page.answer.toPlainText()
+        assert not cancel.isVisible()
+        assert window.library_page.import_button.isEnabled()
+
+        monkeypatch.setattr(
+            window.search,
+            "find",
+            lambda *_args, **_kwargs: SearchResult((), "keyword", "new result"),
+        )
+        window.navigation.setCurrentRow(1)
+        window.search_page.query.setText("new question")
+        window._search(False)
+        wait_for_task(window)
+        assert "new result" in window.search_page.note.text()
+    finally:
+        release.set()
+        close_window(window)
+
+
+@pytest.mark.parametrize("changed", ["query", "mode"])
+def test_search_discards_result_when_query_changes_while_it_runs(
+    app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str
+) -> None:
+    started, release = Event(), Event()
+    paths = AppPaths.resolve(tmp_path / "app")
+    paths.prepare()
+    store = LocalStore(paths.database)
+    window = MainWindow(paths, store, store.initialize())
+    try:
+        wait_for_task(window)
+
+        def delayed(*_args, **_kwargs):
+            started.set()
+            assert release.wait(5)
+            return SearchResult((), "keyword", "obsolete result")
+
+        monkeypatch.setattr(window.search, "find", delayed)
+        window.search_page.query.setText("old question")
+        window._search(False)
+        assert started.wait(5)
+        if changed == "query":
+            window.search_page.query.setText("new question")
+        else:
+            window.search_page.mode.setCurrentIndex(1)
+        release.set()
+        wait_for_task(window)
+        assert "obsolete result" not in window.search_page.note.text()
+    finally:
+        release.set()
+        close_window(window)
+
+
+@pytest.mark.parametrize("outcome", ["cancel", "replace", "away"])
+def test_changed_selection_during_search_restores_only_the_current_preview(
+    app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    started, release = Event(), Event()
+    paths = AppPaths.resolve(tmp_path / "app")
+    paths.prepare()
+    store = LocalStore(paths.database)
+    window = MainWindow(paths, store, store.initialize())
+    window.show()
+    try:
+        wait_for_task(window)
+        for name, marker in (("a", "FirstBody"), ("b", "SecondBody"), ("c", "ReplacementBody")):
+            source = tmp_path / f"{name}.txt"
+            source.write_text(f"CommonNeedle {marker}", encoding="utf-8")
+            window.library.import_files([source])
+        old = window.search.find("CommonNeedle", "keyword")
+        replacement = window.search.find("ReplacementBody", "keyword")
+        assert len(old.hits) == 3 and len(replacement.hits) == 1
+        window.navigation.setCurrentRow(1)
+        page = window.search_page
+        page.query.setText("CommonNeedle")
+        page.mode.setCurrentIndex(1)
+        page.show_search(old)
+        wait_for_task(window)
+
+        def row(name):
+            return next(
+                index
+                for index in range(page.results.count())
+                if page.results.item(index).data(ROLE).passage.file.name == f"{name}.txt"
+            )
+
+        page.results.setCurrentRow(row("a"))
+        wait_for_task(window)
+        assert "FirstBody" in window.preview.toPlainText()
+        previewed = []
+        original_preview = window.library.preview_snapshot
+
+        def track_preview(chunk_id, version):
+            previewed.append(chunk_id)
+            return original_preview(chunk_id, version)
+
+        def delayed(*_args, **_kwargs):
+            started.set()
+            assert release.wait(5)
+            return replacement
+
+        monkeypatch.setattr(window.library, "preview_snapshot", track_preview)
+        monkeypatch.setattr(window.search, "find", delayed)
+        page.query.setText("slow query")
+        window._search(False)
+        assert started.wait(5)
+        page.results.setCurrentRow(row("b"))
+        assert not window.preview.toPlainText()
+        preview_loop = QEventLoop()
+        preview_poll = QTimer()
+        preview_poll.timeout.connect(
+            lambda: (
+                preview_loop.quit()
+                if window.preview_task is None and window._preview_pending is None
+                else None
+            )
+        )
+        preview_poll.start(20)
+        QTimer.singleShot(3000, preview_loop.quit)
+        preview_loop.exec()
+        assert window.search_tasks
+        assert "SecondBody" in window.preview.toPlainText()
+        selected = page.results.item(row("b")).data(ROLE).passage
+        assert previewed == [selected.chunk_id]
+        if outcome == "away":
+            window.navigation.setCurrentRow(0)
+        if outcome != "replace":
+            QTest.mouseClick(window.cancel_search, Qt.MouseButton.LeftButton)
+        release.set()
+        wait_for_task(window)
+
+        if outcome == "away":
+            window.navigation.setCurrentRow(1)
+            wait_for_task(window)
+        if outcome == "replace":
+            expected = replacement.hits[0].passages[0].chunk_id
+            assert "ReplacementBody" in window.preview.toPlainText()
+        else:
+            expected = selected.chunk_id
+            assert "SecondBody" in window.preview.toPlainText()
+        assert previewed[-1] == expected
+    finally:
+        release.set()
+        close_window(window)
+
+
+def test_changed_selection_during_preview_does_not_show_the_old_file(
+    app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started, release = Event(), Event()
+    paths = AppPaths.resolve(tmp_path / "app")
+    paths.prepare()
+    store = LocalStore(paths.database)
+    window = MainWindow(paths, store, store.initialize())
+    window.show()
+    try:
+        wait_for_task(window)
+        for name in ("a", "b"):
+            source = tmp_path / f"{name}.txt"
+            source.write_text(f"CommonNeedle {name} body", encoding="utf-8")
+            window.library.import_files([source])
+        result = window.search.find("CommonNeedle", "keyword")
+        assert len(result.hits) == 2
+        page = window.search_page
+        page.query.setText("CommonNeedle")
+        page.show_search(result)
+        a_index = next(
+            i
+            for i in range(page.results.count())
+            if page.results.item(i).data(ROLE).passage.file.name == "a.txt"
+        )
+        b_index = 1 - a_index
+        a_chunk = page.results.item(a_index).data(ROLE).passage.chunk_id
+        page.results.setCurrentRow(a_index)
+        original = window.library.preview_snapshot
+        shown = []
+        original_show = window._show_preview_payload
+
+        def delayed(chunk_id, version):
+            if chunk_id == a_chunk:
+                started.set()
+                assert release.wait(5)
+            return original(chunk_id, version)
+
+        def show(payload, *args, **kwargs):
+            if payload is not None:
+                shown.append(payload.file.name)
+            original_show(payload, *args, **kwargs)
+
+        monkeypatch.setattr(window.library, "preview_snapshot", delayed)
+        monkeypatch.setattr(window, "_show_preview_payload", show)
+        window.navigation.setCurrentRow(1)
+        assert started.wait(5)
+        page.results.setCurrentRow(b_index)
+        assert not window.preview.toPlainText()
+        release.set()
+        wait_for_task(window)
+        assert shown == ["b.txt"]
+        assert "b body" in window.preview.toPlainText()
+    finally:
+        release.set()
+        close_window(window)
+
+
+def test_non_cancellable_write_hides_search_cancel_and_rejects_a_second_task(
+    app: QApplication, tmp_path: Path
+) -> None:
+    started, release = Event(), Event()
+    paths = AppPaths.resolve(tmp_path / "app")
+    paths.prepare()
+    store = LocalStore(paths.database)
+    window = MainWindow(paths, store, store.initialize())
+    window.show()
+    try:
+        wait_for_task(window)
+
+        def writing(_stop):
+            started.set()
+            assert release.wait(5)
+
+        window._start("正在整理…", writing, lambda _: None, writes=True)
+        assert started.wait(5)
+        cancel = window.findChild(QPushButton, "CancelSearchTask")
+        assert cancel is not None and not cancel.isVisible()
+        assert not window.organize_page.apply.isEnabled()
+        second = []
+        window._start("another", lambda _: second.append(True), lambda _: None)
+        assert "当前" in window.statusBar().currentMessage()
+        release.set()
+        wait_for_task(window)
+        assert not second
+    finally:
+        release.set()
+        close_window(window)
+
+
+def test_navigation_preference_waits_for_the_foreground_task(
+    app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started, release = Event(), Event()
+    paths = AppPaths.resolve(tmp_path / "app")
+    paths.prepare()
+    store = LocalStore(paths.database)
+    window = MainWindow(paths, store, store.initialize())
+    window.show()
+    try:
+        wait_for_task(window)
+        writes = []
+        original = store.set_preference
+
+        def track_preference(key, value):
+            writes.append((key, value))
+            original(key, value)
+
+        def delayed(*_args, **_kwargs):
+            started.set()
+            assert release.wait(5)
+            return SearchResult((), "keyword")
+
+        monkeypatch.setattr(store, "set_preference", track_preference)
+        monkeypatch.setattr(window.search, "find", delayed)
+        window.search_page.query.setText("question")
+        window._search(False)
+        assert started.wait(5)
+        window.navigation.setCurrentRow(3)
+        window._reload_library()
+        for _ in range(100):
+            QTest.qWait(20)
+            if window.catalog_task is None:
+                break
+        assert window.catalog_task is None
+        assert not writes
+        release.set()
+        wait_for_task(window)
+        from seekfolio.ui.tools import HISTORY_KEY
+
+        assert [key for key, _ in writes] == [HISTORY_KEY, "last_page"]
+        assert writes[-1] == ("last_page", "settings")
+    finally:
+        release.set()
+        close_window(window)
+
+
+def test_changed_search_conditions_mark_existing_results_as_previous(
+    app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = AppPaths.resolve(tmp_path / "app")
+    paths.prepare()
+    store = LocalStore(paths.database)
+    window = MainWindow(paths, store, store.initialize())
+    try:
+        wait_for_task(window)
+        monkeypatch.setattr(
+            window.search,
+            "find",
+            lambda *_args, **_kwargs: SearchResult((), "keyword", "old result"),
+        )
+        window.search_page.query.setText("old question")
+        window._search(False)
+        wait_for_task(window)
+        assert "old result" in window.search_page.note.text()
+        assert "上一轮" not in window.search_page.note.text()
+        window.search_page.query.setText("new question")
+        assert "上一轮" in window.search_page.note.text()
+        window.search_page.sort.setCurrentIndex(1)
+        assert "上一轮" in window.search_page.note.text()
+    finally:
+        close_window(window)
+
+
+def test_cancelled_remote_question_keeps_the_request_warning_visible(
+    app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started, release = Event(), Event()
+    monkeypatch.setenv("SEEKFOLIO_LLM_URL", "https://provider.invalid/chat")
+    monkeypatch.setenv("SEEKFOLIO_LLM_MODEL", "mock")
+    monkeypatch.setenv("SEEKFOLIO_LLM_API_KEY", "example-key")
+    paths = AppPaths.resolve(tmp_path / "app")
+    paths.prepare()
+    store = LocalStore(paths.database)
+    window = MainWindow(paths, store, store.initialize())
+    window.show()
+    try:
+        wait_for_task(window)
+
+        def delayed(_question, _mode, _scope, remote, _stop, **_kwargs):
+            assert remote is not None
+            started.set()
+            assert release.wait(5)
+            return Answer("", (), "已取消等待；已发送的远程请求可能仍在处理。")
+
+        monkeypatch.setattr(window.questions, "ask", delayed)
+        window.navigation.setCurrentRow(3)
+        window.settings_page.remote.setChecked(True)
+        window.navigation.setCurrentRow(1)
+        window.search_page.query.setText("question")
+        window._search(True)
+        assert started.wait(5)
+        QTest.mouseClick(window.cancel_search, Qt.MouseButton.LeftButton)
+        release.set()
+        wait_for_task(window)
+        assert "远程请求可能仍在处理" in window.search_page.note.text()
+        assert "远程请求可能仍在处理" in window.statusBar().currentMessage()
+    finally:
+        release.set()
+        close_window(window)
+
+
+@pytest.mark.parametrize("action", ["cancel", "close", "shutdown"])
+def test_remote_cancel_prevents_compatibility_retry_and_new_task_uses_fresh_event(
+    app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    import seekfolio.qa as qa
+
+    monkeypatch.setattr(qa, "REMOTE_POLL_SECONDS", 1.0)
+    request_started, release_error = Event(), Event()
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(body)
+            if len(requests) == 1:
+                request_started.set()
+                release_error.wait(5)
+                content = b'{"error":{"message":"Unsupported response_format"}}'
+                self.send_response(400)
+            else:
+                item = json.loads(body["messages"][1]["content"])["evidence"][0]
+                answer = {
+                    "answer": "New answer [1]",
+                    "citations": [{"chunk_id": item["chunk_id"], "version": item["version"]}],
+                }
+                content = json.dumps(
+                    {"choices": [{"message": {"content": json.dumps(answer)}}]}
+                ).encode()
+                self.send_response(200)
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            try:
+                self.wfile.write(content)
+            except OSError:
+                pass
+
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.daemon_threads = True
+        server_thread = Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        monkeypatch.setenv("SEEKFOLIO_LLM_URL", f"http://127.0.0.1:{server.server_port}/chat")
+        monkeypatch.setenv("SEEKFOLIO_LLM_MODEL", "mock")
+        monkeypatch.setenv("SEEKFOLIO_LLM_API_KEY", "example-key")
+        paths = AppPaths.resolve(tmp_path / "app")
+        paths.prepare()
+        store = LocalStore(paths.database)
+        window = MainWindow(paths, store, store.initialize())
+        window.show()
+        helper = None
+        try:
+            wait_for_task(window)
+            note = tmp_path / "note.txt"
+            note.write_text("UniqueKeyword verified evidence", encoding="utf-8")
+            window.library.import_files([note])
+            window.navigation.setCurrentRow(3)
+            window.settings_page.remote.setChecked(True)
+            window.navigation.setCurrentRow(1)
+            window.search_page.mode.setCurrentIndex(1)
+            window.search_page.query.setText("UniqueKeyword")
+            window._search(True)
+            assert request_started.wait(5)
+            if action == "cancel":
+                QTest.mouseClick(window.cancel_search, Qt.MouseButton.LeftButton)
+                release_error.set()
+            elif action == "close":
+                window.close()
+                release_error.set()
+            else:
+                helper = Thread(target=lambda: (sleep(0.05), release_error.set()), daemon=True)
+                helper.start()
+                window.shutdown()
+            wait_for_task(window)
+            deadline = monotonic() + 3
+            while qa._REMOTE_SLOT.locked() and monotonic() < deadline:
+                QTest.qWait(20)
+            assert not qa._REMOTE_SLOT.locked()
+            assert len(requests) == 1
+
+            if action == "cancel":
+                window._search(True)
+                wait_for_task(window)
+                assert len(requests) == 2
+                assert window.search_page.answer.toPlainText() == "New answer [1]"
+        finally:
+            release_error.set()
+            if helper is not None:
+                helper.join(timeout=2)
+            close_window(window)
+            server.shutdown()
+            server_thread.join(timeout=3)
+
+
+@pytest.mark.parametrize("present", [False, True])
+def test_settings_reports_the_legacy_login_startup_entry(
+    app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, present: bool
+) -> None:
+    monkeypatch.setattr(
+        "seekfolio.ui.window.legacy_startup_registered", lambda: present, raising=False
+    )
+    monkeypatch.setattr("seekfolio.ui.window.starts_with_windows", lambda: False)
+    monkeypatch.setattr(
+        "seekfolio.ui.window.set_startup", lambda _: pytest.fail("unexpected registry write")
+    )
+    paths = AppPaths.resolve(tmp_path / "app")
+    paths.prepare()
+    store = LocalStore(paths.database)
+    window = MainWindow(paths, store, store.initialize(), startup_allowed=True)
+    window.show()
+    try:
+        wait_for_task(window)
+        window.navigation.setCurrentRow(3)
+        notice = window.settings_page.findChild(QLabel, "LegacyStartupNotice")
+        assert notice is not None and notice.isVisible() is present
+        if present:
+            assert "FileMind" in notice.text() and "启动" in notice.text()
+    finally:
+        close_window(window)
 
 
 def test_first_search_after_mode_switch_replaces_multiple_results(
@@ -647,6 +1196,98 @@ def test_desktop_import_search_and_open_citation(
         wait_for_task(window)
         assert window.search_page.file_ids == (citation_file_id,)
         assert len(requests) == 2
+    finally:
+        close_window(window)
+
+
+@pytest.mark.parametrize("entry", ["citation", "file"])
+def test_pdf_preview_reads_and_verifies_one_snapshot(
+    app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    from samples.materialize import write_pdf
+    from seekfolio import library as library_module
+
+    paths = AppPaths.resolve(tmp_path / "app")
+    paths.prepare()
+    store = LocalStore(paths.database)
+    window = MainWindow(paths, store, store.initialize())
+    try:
+        wait_for_task(window)
+        source = tmp_path / "snapshot.pdf"
+        write_pdf(source, ["Snapshot source text"])
+        window.library.import_files([source])
+        file = store.files()[0]
+        passage = store.first_passage(file.id)
+        assert passage is not None
+        original_read = library_module._read
+        reads = []
+
+        def counted_read(path, info):
+            reads.append(path)
+            return original_read(path, info)
+
+        monkeypatch.setattr(library_module, "_read", counted_read)
+        if entry == "citation":
+            payload = window._load_passage_preview(passage, "", lambda: False)
+        else:
+            result = []
+            monkeypatch.setattr(window.library_page, "selected_file", lambda: file)
+            monkeypatch.setattr(
+                window,
+                "_start_preview",
+                lambda operation, _completed: result.append(operation(lambda: False)),
+            )
+            window._preview_file()
+            payload = result[0]
+        assert payload is not None
+        verified, data = payload.passage, payload.pdf_data
+        assert verified is not None
+        assert reads == [window.library.path_for(file)]
+        assert verified.chunk_id == passage.chunk_id
+        assert data == source.read_bytes()
+        assert sha256(data).hexdigest() == verified.file.sha256
+    finally:
+        close_window(window)
+
+
+@pytest.mark.parametrize("mutation", ["before", "during"])
+def test_pdf_preview_rejects_changed_files_and_stale_versions(
+    app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
+) -> None:
+    from samples.materialize import write_pdf
+    from seekfolio import library as library_module
+
+    paths = AppPaths.resolve(tmp_path / "app")
+    paths.prepare()
+    store = LocalStore(paths.database)
+    window = MainWindow(paths, store, store.initialize())
+    try:
+        wait_for_task(window)
+        source = tmp_path / "snapshot.pdf"
+        write_pdf(source, ["Snapshot source text"])
+        window.library.import_files([source])
+        file = store.files()[0]
+        passage = store.first_passage(file.id)
+        assert passage is not None
+        stale = replace(passage, file=replace(passage.file, version=passage.file.version + 1))
+        with pytest.raises(FileAccessError):
+            window._load_passage_preview(stale, "", lambda: False)
+        managed = window.library.path_for(file)
+        if mutation == "before":
+            managed.write_bytes(managed.read_bytes() + b"changed")
+        else:
+            original_open = library_module._open_current
+
+            @contextmanager
+            def change_during_read(path, info):
+                with original_open(path, info) as stream:
+                    yield stream
+                    with path.open("ab") as writer:
+                        writer.write(b"changed")
+
+            monkeypatch.setattr(library_module, "_open_current", change_during_read)
+        with pytest.raises(FileAccessError):
+            window._load_passage_preview(passage, "", lambda: False)
     finally:
         close_window(window)
 

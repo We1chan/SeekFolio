@@ -2,6 +2,7 @@
 
 import logging
 from collections.abc import Callable
+from threading import Event
 from typing import Any
 
 from PySide6.QtCore import QThread
@@ -16,16 +17,24 @@ class Task(QThread):
         parent: QWidget,
         operation: Callable[[Callable[[], bool]], Any],
         completed: Callable[[Any], None],
+        cancel_event: Event | None = None,
     ) -> None:
         super().__init__(parent)
         self.operation = operation
         self.completed = completed
+        self.cancel_event = cancel_event if cancel_event is not None else Event()
         self.result = None
         self.error = ""
 
+    def interrupt(self) -> None:
+        self.cancel_event.set()
+        self.requestInterruption()
+
     def run(self) -> None:
         try:
-            self.result = self.operation(self.isInterruptionRequested)
+            self.result = self.operation(
+                lambda: self.cancel_event.is_set() or self.isInterruptionRequested()
+            )
         except FileAccessError as error:
             self.error = str(error)
         except Exception:

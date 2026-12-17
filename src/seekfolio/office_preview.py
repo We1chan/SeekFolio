@@ -11,6 +11,7 @@ from defusedxml.ElementTree import fromstring
 
 from seekfolio.documents import MAX_ARCHIVE_BYTES, MAX_FILE_BYTES
 from seekfolio.library import FileAccessError
+from seekfolio.runtime import worker_command
 
 SUPPORTED = {".docx": "Word", ".xlsx": "Excel", ".pptx": "PowerPoint"}
 
@@ -69,7 +70,7 @@ def convert(library, file):
         source.write_bytes(data)
         try:
             result = subprocess.run(
-                [sys.executable, "-m", "seekfolio.office_preview", str(source)],
+                worker_command("seekfolio.office_preview", str(source)),
                 timeout=45,
                 creationflags=subprocess.CREATE_NO_WINDOW,
                 capture_output=True,

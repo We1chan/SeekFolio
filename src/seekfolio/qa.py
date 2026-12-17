@@ -6,6 +6,8 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from http.client import HTTPException
+from threading import Event, Lock, Thread, local
+from time import monotonic
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -18,6 +20,10 @@ MAX_EVIDENCE = 8
 MAX_EXCERPT_CHARS = 1_200
 MAX_RESPONSE_BYTES = 512 * 1024
 REMOTE_TIMEOUT_SECONDS = 60
+REMOTE_POLL_SECONDS = 0.05
+_REMOTE_SLOT = Lock()
+_REMOTE_CONTEXT = local()
+_CITATION_NOTICE = "已核验引用来源、版本和摘录；回答是否受证据支持，请自行核对。"
 _MULTI_CITE = re.compile(r"\[(\d+(?:\s*[,，、]\s*\d+)+)\]")
 _SINGLE_CITE = re.compile(r"\[([0-9]+)\]")
 _SYSTEM = (
@@ -66,10 +72,16 @@ class RemoteSettings:
 
     @classmethod
     def from_environment(cls) -> "RemoteSettings | None":
-        url, model, key = (
+        values = tuple(
             os.environ.get(name, "").strip()
             for name in ("SEEKFOLIO_LLM_URL", "SEEKFOLIO_LLM_MODEL", "SEEKFOLIO_LLM_API_KEY")
         )
+        if not any(values):
+            values = tuple(
+                os.environ.get(name, "").strip()
+                for name in ("FILEMIND_LLM_URL", "FILEMIND_LLM_MODEL", "FILEMIND_LLM_API_KEY")
+            )
+        url, model, key = values
         try:
             parsed = urlsplit(url)
             https = parsed.scheme == "https" or (
@@ -108,9 +120,36 @@ class _NoRedirect(HTTPRedirectHandler):
         raise HTTPError(req.full_url, code, msg, headers, fp)
 
 
+class _QuestionCancelled(Exception):
+    pass
+
+
+class _RemoteBusy(Exception):
+    pass
+
+
+def _read_response(response, limit: int, stop: Event | None, deadline: float) -> bytes:
+    data = bytearray()
+    while len(data) < limit:
+        if stop is not None and stop.is_set():
+            raise _QuestionCancelled
+        if monotonic() >= deadline:
+            raise TimeoutError("Remote response deadline exceeded")
+        chunk = response.read1(min(64 * 1024, limit - len(data)))
+        if not chunk:
+            break
+        data.extend(chunk)
+    if stop is not None and stop.is_set():
+        raise _QuestionCancelled
+    if monotonic() >= deadline:
+        raise TimeoutError("Remote response deadline exceeded")
+    return bytes(data)
+
+
 def _request_answer(
     settings: RemoteSettings, question: str, evidence: tuple[Citation, ...]
 ) -> dict:
+    stop = getattr(_REMOTE_CONTEXT, "stop", None)
     context = [
         {
             "chunk_id": item.passage.chunk_id,
@@ -138,22 +177,34 @@ def _request_answer(
         "messages": messages,
         "response_format": {"type": "json_object"},
     }
+    deadline = monotonic() + REMOTE_TIMEOUT_SECONDS
 
     def send() -> bytes:
+        if stop is not None and stop.is_set():
+            raise _QuestionCancelled
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Remote response deadline exceeded")
         request = Request(
             settings.url,
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
             headers={"Authorization": f"Bearer {settings.key}", "Content-Type": "application/json"},
             method="POST",
         )
-        with opener.open(request, timeout=REMOTE_TIMEOUT_SECONDS) as response:
-            return response.read(MAX_RESPONSE_BYTES + 1)
+        with opener.open(request, timeout=remaining) as response:
+            return _read_response(response, MAX_RESPONSE_BYTES + 1, stop, deadline)
 
     try:
         data = send()
     except HTTPError as error:
         with error:
-            detail = error.read(4096).lower() if error.code in {400, 422} else b""
+            detail = (
+                _read_response(error, 4096, stop, deadline).lower()
+                if error.code in {400, 422}
+                else b""
+            )
+        if stop is not None and stop.is_set():
+            raise _QuestionCancelled
         if b"response_format" not in detail and b"json_object" not in detail:
             raise
         # Some compatible endpoints reject JSON mode but can follow the JSON prompt.
@@ -172,6 +223,51 @@ def _request_answer(
     if not isinstance(answer, dict):
         raise ValueError("Expected an answer object")
     return answer
+
+
+def _wait_for_answer(
+    settings: RemoteSettings,
+    question: str,
+    evidence: tuple[Citation, ...],
+    cancelled: Callable[[], bool],
+    cancel_event: Event | None = None,
+) -> dict:
+    if cancelled() or (cancel_event is not None and cancel_event.is_set()):
+        raise _QuestionCancelled
+    if not _REMOTE_SLOT.acquire(blocking=False):
+        raise _RemoteBusy
+    done = Event()
+    stop = cancel_event if cancel_event is not None else Event()
+    outcome = []
+
+    def request() -> None:
+        _REMOTE_CONTEXT.stop = stop
+        try:
+            outcome.append((True, _request_answer(settings, question, evidence)))
+        except Exception as error:
+            outcome.append((False, error))
+        finally:
+            del _REMOTE_CONTEXT.stop
+            _REMOTE_SLOT.release()
+            done.set()
+
+    worker = Thread(target=request, name="SeekFolio remote answer", daemon=True)
+    try:
+        worker.start()
+    except BaseException:
+        _REMOTE_SLOT.release()
+        raise
+    while not done.wait(REMOTE_POLL_SECONDS):
+        if cancelled():
+            stop.set()
+            raise _QuestionCancelled
+    if cancelled():
+        stop.set()
+        raise _QuestionCancelled
+    success, value = outcome[0]
+    if not success:
+        raise value
+    return value
 
 
 def _verified_quote(excerpt: str, quote: str) -> str:
@@ -292,7 +388,11 @@ class Questions:
         wait_for_vectors: bool = True,
         on_evidence=None,
         history: tuple[str, ...] = (),
+        cancel_event: Event | None = None,
     ) -> Answer:
+        def stopped() -> bool:
+            return (cancel_event is not None and cancel_event.is_set()) or cancelled()
+
         question = question.strip()[:MAX_QUERY_CHARS]
         focused = scope.file_ids is not None and 1 <= len(scope.file_ids) <= 2
         per_file = MAX_EVIDENCE if focused else 2
@@ -304,7 +404,7 @@ class Questions:
             replace(scope, content_only=True),
             limit=MAX_EVIDENCE,
             passages_per_file=per_file,
-            cancelled=cancelled,
+            cancelled=stopped,
             wait_for_vectors=wait_for_vectors,
         )
         passages = [
@@ -315,9 +415,19 @@ class Questions:
         ][:MAX_EVIDENCE]
         if history:
             question = "先前问题：" + " / ".join(history) + "\n本次追问：" + question
-        return self._answer(question, passages, remote, cancelled, result.notice, on_evidence)
+        return self._answer(
+            question,
+            passages,
+            remote,
+            stopped,
+            result.notice,
+            on_evidence,
+            cancel_event=cancel_event,
+        )
 
-    def study(self, question, scope, remote=None, cancelled=_continue, on_evidence=None):
+    def study(
+        self, question, scope, remote=None, cancelled=_continue, on_evidence=None, cancel_event=None
+    ):
         if not scope.file_ids or len(scope.file_ids) > MAX_EVIDENCE:
             return Answer("", (), "请指定 1 至 8 份有正文的文件。")
         passages = self.search.store.sample_passages(replace(scope, content_only=True))
@@ -329,13 +439,26 @@ class Questions:
             "基于所选文件的抽样摘录。",
             on_evidence,
             scope.file_ids,
+            cancel_event=cancel_event,
         )
 
-    def _answer(self, question, passages, remote, cancelled, notice, on_evidence, study=None):
+    def _answer(
+        self,
+        question,
+        passages,
+        remote,
+        cancelled,
+        notice,
+        on_evidence,
+        study=None,
+        cancel_event=None,
+    ):
         evidence = self._live(
             tuple(Citation(p, p.text.strip()[:MAX_EXCERPT_CHARS]) for p in passages)
         )
-        if not evidence or cancelled():
+        if cancelled():
+            return Answer("", (), notice + "已取消问答。")
+        if not evidence:
             return Answer("", (), notice + "当前范围没有可引用的原文。")
         if study and len({c.passage.file.id for c in evidence}) != len(set(study)):
             return Answer("", evidence, "部分选中文件没有有效正文，请核对筛选条件或重新索引。")
@@ -356,7 +479,13 @@ class Questions:
         if cancelled():
             return Answer("", (), "已取消。")
         try:
-            text, citations = _validate(_request_answer(remote, question, evidence), evidence)
+            text, citations = _validate(
+                _wait_for_answer(remote, question, evidence, cancelled, cancel_event), evidence
+            )
+        except _QuestionCancelled:
+            return Answer("", (), notice + "已取消等待；已发送的远程请求可能仍在处理。")
+        except _RemoteBusy:
+            return Answer("", evidence, notice + "上一次远程问答仍在结束，请稍后重试。")
         except (
             OSError,
             HTTPException,
@@ -375,4 +504,4 @@ class Questions:
             return Answer("", live, notice + "问答期间原文已变更。以下是仍可核对的原文摘录。")
         if not text:
             return Answer("", live, notice + "当前证据不足以回答。以下是相关原文摘录。")
-        return Answer(text, citations, notice)
+        return Answer(text, citations, notice + _CITATION_NOTICE)
